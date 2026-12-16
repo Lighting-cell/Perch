@@ -4,7 +4,7 @@ version = "1.3.6"
 default-run = "perch"
 edition = "2021"
 license = "MIT"
-description = "A lightweight Windows terminal host with an AI CLI session dashboard"
+description = "A lightweight Rust Windows terminal host using ConPTY, with an AI CLI session dashboard"
 
 [dependencies]
 anyhow = "1"

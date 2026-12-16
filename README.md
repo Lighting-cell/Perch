@@ -1,15 +1,15 @@
 # Perch
 
-轻量的 Windows 原生终端宿主 + AI CLI 会话看板。
+轻量的 Rust Windows 终端宿主 + AI CLI 会话看板。
 
-Perch 支持独立 Win32 窗口和经典终端界面。它使用 ConPTY 运行 cmd 或 PowerShell，并通过进程树和会话文件显示 Claude Code、Codex、Qoder、Kimi 和 MiniMax Code 的状态。
+Perch 是用 Rust 编写的终端宿主，支持独立 Win32 窗口和经典终端界面。它通过 Windows ConPTY 承载真实的 cmd 或 PowerShell 进程，并由 Perch 自己解析 VT/ANSI、维护屏幕网格和绘制界面；它不使用 Windows Terminal 作为渲染宿主。Perch 还通过进程树和会话文件显示 Claude Code、Codex、Qoder、Kimi 和 MiniMax Code 的状态。
 
 > 当前版本 v1.3.6（Windows 11 x64）
 > 终端交互键盘优先；支持 Perch 自定义鼠标模式（拖动选择/复制、右键粘贴、滚轮回滚）与 Windows 原生鼠标模式。
 
 ## 特性
 
-- 真实 Windows 终端：ConPTY + `cmd.exe /K` / `powershell.exe -NoExit -Command`，不模拟 shell
+- Rust 自研终端内核 + Windows ConPTY：Perch 自己解析 VT/ANSI 并绘制界面，ConPTY 仅承载真实的 `cmd.exe /K` / `powershell.exe -NoExit -Command` 进程，不模拟 shell，也不依赖 Windows Terminal 的界面
 - 会话看板：Agent、状态、最近活动、运行时长；会话列表内容超出可见区域时右侧显示滚动条
 - 账户额度与上下文：
   - Codex 从全部近期 rollout 中读取最新 token_count/rate_limits（支持跨会话账户额度），Claude 优先最新侧车状态，各探针启动/刷新会向后读取最多 2 MiB 取最新用量记录；DeepSeek 自动余额查询 15 秒刷新
@@ -36,7 +36,7 @@ Perch 支持独立 Win32 窗口和经典终端界面。它使用 ConPTY 运行 c
 - 工作区：会话列表下方独立文件浏览面板，显示当前会话工作区目录与文件/子文件夹；每 1 秒自动刷新目录内容；单击选中条目并高亮显示，再次点击（或双击）文件夹在面板内进入/文件用系统默认程序打开（docx/pptx/xlsx/pdf/txt/图片等，不弹出资源管理器窗口）；支持鼠标滚轮滚动；内容超出可见区域时右侧显示与终端区风格一致的滚动条；随选中会话/Agent cwd 实时更新
 - 输入法光标锚点：终端隐藏光标或全屏 TUI 下仍把物理光标锚定到终端输入位置，中文输入法候选框跟随右侧终端输入区
 - 右键“在 Perch 中打开”：通过经典 Shell 注册表项加入文件夹/空白处右键菜单（Windows 11 位于“显示更多选项”中）
-- 右键“在 Perch 中打开”请求会尝试激活 Windows Terminal 宿主窗口
+- 右键“在 Perch 中打开”请求会尝试激活已有的 Windows Terminal 宿主窗口（仅作为兼容性集成，不参与 Perch 的终端渲染）
 - 运行中的 Agent 显示初版“Perch Ripple”波纹动效（· ∘ ○ ◎ ◉ ◎ ○ ∘，约 160ms 一帧）
 - Job Object 绑定 shell PID：清理会话或关闭 Perch 时终止整棵进程树
 - 单实例：从不同目录右键“在 Perch 中打开”时复用现有窗口，并新增对应 cwd 的会话
@@ -201,7 +201,7 @@ update_check = false
 ```
 
 - 快捷键支持单字符、`ctrl+`/`alt+`/`shift+` 组合以及 `f1..f12`、`enter`、`esc`、`tab`、`up/down/left/right` 等名称
-- 字号由宿主终端控制（Windows Terminal 可使用 `Ctrl+=` / `Ctrl+-` / `Ctrl+0` 缩放），TUI 进程无法修改宿主字体大小
+- 经典终端模式下字号由外部宿主控制（Windows Terminal 可使用 `Ctrl+=` / `Ctrl+-` / `Ctrl+0` 缩放）；独立 Win32 窗口由 Perch 自己计算网格和绘制，TUI 进程无法修改经典宿主字体大小
 - 历史统计保存在 `%LOCALAPPDATA%\Perch\stats.json`：
   - 面板显示全部统计分组和全部工具调用记录（最多保留的 500 条），自动换行并用 `↑/↓` `PgUp/PgDn` `Home/End` 滚动到任意内容，不再限制只显示最近 50 条
   - 面板使用更宽的弹窗并自动换行，工具调用摘要完整显示；按真实终端宽度换行后可滚动
