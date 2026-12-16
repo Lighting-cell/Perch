@@ -1,0 +1,44 @@
+[
+  {
+    "mode": "before",
+    "batch": 1,
+    "seconds": 3.25,
+    "perch_cpu_seconds": 0.219,
+    "lines": 28800
+  },
+  {
+    "mode": "win32",
+    "batch": 1,
+    "seconds": 3.25,
+    "perch_cpu_seconds": 0.375,
+    "lines": 28800
+  },
+  {
+    "mode": "win32",
+    "batch": 2,
+    "seconds": 3.25,
+    "perch_cpu_seconds": 0.453,
+    "lines": 28800
+  },
+  {
+    "mode": "before",
+    "batch": 2,
+    "seconds": 3.25,
+    "perch_cpu_seconds": 0.5,
+    "lines": 28800
+  },
+  {
+    "mode": "before",
+    "batch": 3,
+    "seconds": 3.25,
+    "perch_cpu_seconds": 0.469,
+    "lines": 28800
+  },
+  {
+    "mode": "win32",
+    "batch": 3,
+    "seconds": 3.251,
+    "perch_cpu_seconds": 0.375,
+    "lines": 28800
+  }
+]

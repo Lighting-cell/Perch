@@ -1,0 +1,26 @@
+{
+  "agent_pid": 12345,
+  "shell_pid": 67890,
+  "provider": "any-cli",
+  "api_provider": "Any API",
+  "model": "any-model",
+  "session_name": "my-session",
+  "context": {
+    "used": 86000,
+    "limit": 200000
+  },
+  "quota": [
+    {
+      "type": "window",
+      "label": "5h",
+      "used_percent": 78,
+      "resets_at": 1797193697
+    },
+    {
+      "type": "balance",
+      "remaining": 12.4,
+      "currency": "USD"
+    }
+  ],
+  "updated_at": 1797190000
+}

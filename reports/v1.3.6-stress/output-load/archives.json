@@ -1,0 +1,68 @@
+[
+  {
+    "batch": "PerchBench4ea3dedb15",
+    "archive_bytes": 76727420,
+    "counts": [
+      200200,
+      200000,
+      200000,
+      300000
+    ],
+    "markers": 131
+  },
+  {
+    "batch": "PerchBench5bf93aae72",
+    "archive_bytes": 76727420,
+    "counts": [
+      200200,
+      200000,
+      200000,
+      300000
+    ],
+    "markers": 131
+  },
+  {
+    "batch": "PerchBench901e5ad914",
+    "archive_bytes": 76727420,
+    "counts": [
+      200200,
+      200000,
+      200000,
+      300000
+    ],
+    "markers": 131
+  },
+  {
+    "batch": "PerchBenchbe6a977d9d",
+    "archive_bytes": 76727420,
+    "counts": [
+      200200,
+      200000,
+      200000,
+      300000
+    ],
+    "markers": 131
+  },
+  {
+    "batch": "PerchBenche79c9e0a91",
+    "archive_bytes": 76727420,
+    "counts": [
+      200200,
+      200000,
+      200000,
+      300000
+    ],
+    "markers": 131
+  },
+  {
+    "batch": "PerchBenchf70614d7fa",
+    "archive_bytes": 76727420,
+    "counts": [
+      200200,
+      200000,
+      200000,
+      300000
+    ],
+    "markers": 131
+  }
+]

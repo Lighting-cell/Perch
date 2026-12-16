@@ -1,0 +1,6 @@
+workload,samples_per_build,before_p50_ms,after_p50_ms
+ascii,14,21.084,21.073
+ansi,14,24.025,21.642
+cjk,14,23.293,23.266
+redraw,14,17.409,16.801
+long,14,2.750,2.667

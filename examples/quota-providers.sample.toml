@@ -1,0 +1,14 @@
+# DeepSeek account balance example.
+# Set DEEPSEEK_API_KEY in the environment before starting Perch.
+# Do not put API keys in this file.
+
+[[quota_providers]]
+id = "deepseek"
+label = "Qoder · DeepSeek"
+url = "https://api.deepseek.com/user/balance"
+auth_env = "DEEPSEEK_API_KEY"
+auth_header = "Authorization"
+auth_prefix = "Bearer "
+interval_secs = 60
+remaining = "/balance_infos/0/total_balance"
+currency = "/balance_infos/0/currency"

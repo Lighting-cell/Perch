@@ -1,0 +1,34 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+        shell: powershell
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $manifestVersion = (cargo metadata --locked --no-deps --format-version 1 |
+            ConvertFrom-Json).packages | Where-Object name -eq 'perch' | Select-Object -ExpandProperty version
+          if ($env:GITHUB_REF_NAME -ne "v$manifestVersion") {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $manifestVersion"
+          }
+          cargo xtask dist --version $manifestVersion
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/dist/Perch-Setup-*.exe
+            target/dist/*.sha256
