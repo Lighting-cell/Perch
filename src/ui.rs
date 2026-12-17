@@ -489,10 +489,15 @@ fn draw_horizontal_scrollbar(
         x: area.x,
         y: area.y,
         width: area.width,
-        thumb: thumb_left as u16,
         thumb_width: thumb_len as u16,
         max_offset,
+        offset,
     })
+}
+
+pub(crate) fn rail_colors(kind: crate::config::ThemeKind) -> (Color, Color) {
+    let theme = theme(kind);
+    (theme.border_idle, theme.accent_cyan)
 }
 
 fn line_display_width(line: &Line<'_>) -> usize {

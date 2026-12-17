@@ -1192,6 +1192,7 @@ pub struct Screen {
     scrollback_offset: usize,
     cursor_visible: bool,
     application_cursor: bool,
+    alternate_scroll: bool,
     bracketed_paste: bool,
     mouse_mode: MouseProtocolMode,
     mouse_encoding: MouseProtocolEncoding,
@@ -1210,6 +1211,7 @@ impl Screen {
             scrollback_offset: 0,
             cursor_visible: true,
             application_cursor: false,
+            alternate_scroll: true,
             bracketed_paste: false,
             mouse_mode: MouseProtocolMode::None,
             mouse_encoding: MouseProtocolEncoding::Default,
@@ -1305,6 +1307,10 @@ impl Screen {
 
     pub fn application_cursor(&self) -> bool {
         self.application_cursor
+    }
+
+    pub fn alternate_scroll(&self) -> bool {
+        self.alt_active && self.alternate_scroll
     }
 
     pub fn bracketed_paste(&self) -> bool {
@@ -1989,6 +1995,7 @@ impl Parser {
     fn set_private_mode(&mut self, mode: u32, enable: bool) {
         match mode {
             1 => self.screen.application_cursor = enable,
+            1007 => self.screen.alternate_scroll = enable,
             25 => self.screen.cursor_visible = enable,
             7 => self.screen.auto_wrap = enable,
             47 | 1047 | 1049 => {
@@ -2138,6 +2145,7 @@ impl Parser {
         self.screen.scrollback_offset = 0;
         self.screen.cursor_visible = true;
         self.screen.application_cursor = false;
+        self.screen.alternate_scroll = true;
         self.screen.bracketed_paste = false;
         self.screen.mouse_mode = MouseProtocolMode::None;
         self.screen.mouse_encoding = MouseProtocolEncoding::Default;

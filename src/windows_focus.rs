@@ -22,7 +22,7 @@ pub fn wheel_scroll_lines() -> u32 {
             0,
         )
     };
-    if ok == 0 || lines == 0 || lines > 50 {
+    if ok == 0 {
         3
     } else {
         lines

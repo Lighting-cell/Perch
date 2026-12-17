@@ -271,6 +271,151 @@ enum Frontend {
     Window(Box<win32_window::Window>),
 }
 
+pub(crate) struct FrontendInput {
+    event: Event,
+    wheel_delta: Option<i32>,
+    pointer_x: Option<(i32, i32)>,
+}
+
+impl From<Event> for FrontendInput {
+    fn from(event: Event) -> Self {
+        Self {
+            event,
+            wheel_delta: None,
+            pointer_x: None,
+        }
+    }
+}
+
+pub(crate) struct WheelScreen {
+    offset: usize,
+    limit: usize,
+    height: u16,
+    mouse: Option<crate::vt::MouseProtocolEncoding>,
+    alternate_scroll: bool,
+    application_cursor: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WheelRoute {
+    History,
+    Mouse(crate::vt::MouseProtocolEncoding),
+    Arrows,
+}
+
+struct TerminalWheel {
+    route: Option<(u32, WheelRoute)>,
+    units: i64,
+    last_offset: usize,
+    system_lines: u32,
+}
+
+impl Default for TerminalWheel {
+    fn default() -> Self {
+        Self {
+            route: None,
+            units: 0,
+            last_offset: 0,
+            system_lines: windows_focus::wheel_scroll_lines(),
+        }
+    }
+}
+
+enum WheelAction {
+    None,
+    Scroll(i32),
+    Send(Vec<u8>),
+}
+
+impl TerminalWheel {
+    fn apply(
+        &mut self,
+        id: u32,
+        screen: WheelScreen,
+        mut mouse: crossterm::event::MouseEvent,
+        delta: i32,
+    ) -> WheelAction {
+        let route = if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+            WheelRoute::History
+        } else if let Some(encoding) = screen.mouse {
+            WheelRoute::Mouse(encoding)
+        } else if screen.alternate_scroll {
+            WheelRoute::Arrows
+        } else {
+            WheelRoute::History
+        };
+        if self.route != Some((id, route)) {
+            self.route = Some((id, route));
+            self.units = 0;
+            self.last_offset = screen.offset;
+        }
+        if route == WheelRoute::History {
+            if self.last_offset != screen.offset {
+                self.units = 0;
+            }
+            let lines = if self.system_lines == u32::MAX {
+                u32::from(screen.height)
+            } else {
+                self.system_lines
+            };
+            let start = screen.offset as i64 * 120;
+            let target = (start + self.units + i64::from(delta) * i64::from(lines))
+                .clamp(0, screen.limit as i64 * 120);
+            let rounded = (target + 59) / 120;
+            self.units = target - rounded * 120;
+            self.last_offset = rounded as usize;
+            let rows = (rounded - screen.offset as i64) as i32;
+            return if rows == 0 {
+                WheelAction::None
+            } else {
+                WheelAction::Scroll(rows)
+            };
+        }
+        let delta = i64::from(delta);
+        if self.units.signum() != delta.signum() {
+            self.units = 0;
+        }
+        self.units += delta;
+        let notches = self.units / 120;
+        self.units %= 120;
+        if notches == 0 {
+            return WheelAction::None;
+        }
+        let up = notches > 0;
+        mouse.kind = if up {
+            MouseEventKind::ScrollUp
+        } else {
+            MouseEventKind::ScrollDown
+        };
+        let bytes = match route {
+            WheelRoute::Mouse(encoding) => encode_inner_mouse_with(
+                encoding,
+                mouse.kind,
+                mouse.column,
+                mouse.row,
+                mouse.modifiers,
+            )
+            .unwrap_or_default(),
+            WheelRoute::Arrows => term::encode_key(
+                KeyEvent::new(
+                    if up { KeyCode::Up } else { KeyCode::Down },
+                    KeyModifiers::NONE,
+                ),
+                term::InputMode {
+                    application_cursor: screen.application_cursor,
+                },
+            )
+            .unwrap_or_default(),
+            WheelRoute::History => unreachable!(),
+        };
+        if bytes.is_empty() {
+            WheelAction::None
+        } else {
+            WheelAction::Send(bytes.repeat(notches.unsigned_abs() as usize))
+        }
+    }
+}
+
 impl Frontend {
     fn size(&self) -> Result<ratatui::layout::Size> {
         Ok(match self {
@@ -302,9 +447,13 @@ impl Frontend {
         Ok(())
     }
 
-    fn next_event(&mut self, timeout: Duration, frame_pending: bool) -> Result<Option<Event>> {
+    fn next_event(
+        &mut self,
+        timeout: Duration,
+        frame_pending: bool,
+    ) -> Result<Option<FrontendInput>> {
         match self {
-            Self::Console(_) if event::poll(timeout)? => Ok(Some(event::read()?)),
+            Self::Console(_) if event::poll(timeout)? => Ok(Some(event::read()?.into())),
             Self::Console(_) => Ok(None),
             Self::Window(window) => Ok(window.next_event(timeout, frame_pending)),
         }
@@ -334,10 +483,8 @@ fn run(
     let mut last_draw = Instant::now()
         .checked_sub(Duration::from_millis(16))
         .unwrap_or_else(Instant::now);
-    let wheel_lines = windows_focus::wheel_scroll_lines().clamp(1, 20) as i32;
-    let mut last_wheel_scroll: Option<Instant> = None;
-    let mut last_wheel_event: Option<Instant> = None;
-    let mut pending_wheel: Option<(u32, bool, crossterm::event::MouseEvent)> = None;
+    let mut wheel = TerminalWheel::default();
+    let mut panel_wheel = (0u8, 0i32);
     let mut name_checks: HashMap<u32, Instant> = HashMap::new();
     let frame_interval = match terminal {
         Frontend::Console(_) => Duration::from_millis(16),
@@ -353,81 +500,27 @@ fn run(
         let area = Rect::new(0, 0, size.width, size.height);
         let terminal_area = ui::terminal_area(area);
         let workspace_area = ui::workspace_area(area);
-        if app.sync_workspace() {
+        if !app.horizontal_drag_active() && app.sync_workspace() {
             dirty = true;
         }
 
-        if app.focus == Focus::NewSession
+        if matches!(app.focus, Focus::NewSession)
             || app.show_stats
             || app.search.is_some()
             || app.edit.is_some()
         {
-            pending_wheel = None;
-        }
-        if let Some((queued_id, queued_alternate, wheel)) = pending_wheel {
-            if app.selected_id() == Some(queued_id)
-                && runtime.is_alternate_screen(queued_id) == queued_alternate
-            {
-                let agent = app.selected_session().is_some_and(app::session_is_agent);
-                let interval = if queued_alternate {
-                    Duration::from_millis(100)
-                } else if agent {
-                    Duration::from_millis(55)
-                } else {
-                    Duration::from_millis(24)
-                };
-                let now = Instant::now();
-                let due = last_wheel_scroll
-                    .is_none_or(|last| now.saturating_duration_since(last) >= interval);
-                if due {
-                    pending_wheel = None;
-                    let up = wheel.kind == MouseEventKind::ScrollUp;
-                    let direction = if up { 1 } else { -1 };
-                    app.clear_selection();
-                    if queued_alternate {
-                        if let Some((mode, encoding)) = runtime.inner_mouse_mode(queued_id) {
-                            if mode != crate::vt::MouseProtocolMode::None {
-                                if let Some(bytes) = encode_inner_mouse_with(
-                                    encoding,
-                                    wheel.kind,
-                                    wheel.column,
-                                    wheel.row,
-                                    wheel.modifiers,
-                                ) {
-                                    if let Err(err) = runtime.write_raw(queued_id, &bytes) {
-                                        diagnostics::log(format!("mouse scroll error: {err:#}"));
-                                    }
-                                }
-                            } else if !agent {
-                                let key = if up {
-                                    KeyCode::PageUp
-                                } else {
-                                    KeyCode::PageDown
-                                };
-                                if let Err(err) = runtime
-                                    .write_key(queued_id, KeyEvent::new(key, KeyModifiers::NONE))
-                                {
-                                    diagnostics::log(format!("mouse scroll error: {err:#}"));
-                                }
-                            }
-                        }
-                    } else {
-                        runtime.scroll(queued_id, direction * if agent { 1 } else { wheel_lines });
-                    }
-                    last_wheel_scroll = Some(now);
-                    dirty = true;
-                }
-            } else {
-                pending_wheel = None;
-            }
+            wheel.route = None;
         }
 
-        if dirty && last_draw.elapsed() >= frame_interval {
-            if app.focus == Focus::Terminal {
-                if let Some(id) = app.selected_id() {
-                    if terminal_area.width > 0 && terminal_area.height > 0 {
-                        runtime.resize(id, terminal_area.width, terminal_area.height);
-                    }
+        let draw_interval = if native_window && app.horizontal_drag_active() {
+            Duration::from_millis(8)
+        } else {
+            frame_interval
+        };
+        if dirty && last_draw.elapsed() >= draw_interval {
+            if let Some(id) = app.selected_id() {
+                if terminal_area.width > 0 && terminal_area.height > 0 {
+                    runtime.resize(id, terminal_area.width, terminal_area.height);
                 }
             }
             terminal.draw(app, runtime)?;
@@ -446,20 +539,45 @@ fn run(
             }
         }
 
-        let mut poll_timeout = if pending_wheel.is_some()
-            || app
-                .sessions
-                .iter()
-                .any(|session| !session.state.is_terminal())
+        let mut poll_timeout = if app
+            .sessions
+            .iter()
+            .any(|session| !session.state.is_terminal())
         {
             Duration::from_millis(2)
         } else {
             Duration::from_millis(8)
         };
         if dirty && matches!(terminal, Frontend::Window(_)) {
-            poll_timeout = poll_timeout.min(frame_interval.saturating_sub(last_draw.elapsed()));
+            poll_timeout = poll_timeout.min(draw_interval.saturating_sub(last_draw.elapsed()));
         }
-        if let Some(event) = terminal.next_event(poll_timeout, dirty)? {
+        if let Some(FrontendInput {
+            event,
+            wheel_delta,
+            pointer_x,
+        }) = terminal.next_event(poll_timeout, dirty)?
+        {
+            let mut panel_steps = 1;
+            if let (Event::Mouse(mouse), Some(delta)) = (&event, wheel_delta) {
+                let panel = if app.show_stats {
+                    1
+                } else if mouse_over(mouse.column, mouse.row, workspace_area) {
+                    2
+                } else if ui::list_contains(area, mouse.column, mouse.row) {
+                    3
+                } else {
+                    0
+                };
+                if panel != panel_wheel.0 || panel_wheel.1.signum() != delta.signum() {
+                    panel_wheel = (panel, 0);
+                }
+                if panel != 0 {
+                    wheel.route = None;
+                    panel_wheel.1 += delta;
+                    panel_steps = (panel_wheel.1 / 120).unsigned_abs() as i32;
+                    panel_wheel.1 %= 120;
+                }
+            }
             match event {
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
@@ -512,11 +630,15 @@ fn run(
                     let max = app.stats_max_scroll.get();
                     match mouse.kind {
                         MouseEventKind::ScrollUp => {
-                            app.stats_scroll = app.stats_scroll.saturating_sub(3).min(max);
+                            app.stats_scroll = app
+                                .stats_scroll
+                                .saturating_sub(3 * panel_steps as usize)
+                                .min(max);
                             dirty = true;
                         }
                         MouseEventKind::ScrollDown => {
-                            app.stats_scroll = (app.stats_scroll + 3).min(max);
+                            app.stats_scroll =
+                                (app.stats_scroll + 3 * panel_steps as usize).min(max);
                             dirty = true;
                         }
                         _ => {}
@@ -529,23 +651,24 @@ fn run(
                         && app.edit.is_none()
                         && !app.show_stats =>
                 {
-                    if app.horizontal_mouse(mouse) {
-                        dirty = true;
+                    let offsets = (app.list_scroll_x.get(), app.workspace_scroll_x.get());
+                    if app.horizontal_mouse(mouse, pointer_x) {
+                        dirty |= offsets != (app.list_scroll_x.get(), app.workspace_scroll_x.get());
                     } else if mouse_over(mouse.column, mouse.row, workspace_area) {
                         match mouse.kind {
                             MouseEventKind::ScrollUp => {
                                 if mouse.modifiers.contains(KeyModifiers::SHIFT) {
-                                    app.scroll_workspace_horizontal(-3);
+                                    app.scroll_workspace_horizontal(-3 * panel_steps);
                                 } else {
-                                    app.scroll_workspace(-3);
+                                    app.scroll_workspace(-3 * panel_steps);
                                 }
                                 dirty = true;
                             }
                             MouseEventKind::ScrollDown => {
                                 if mouse.modifiers.contains(KeyModifiers::SHIFT) {
-                                    app.scroll_workspace_horizontal(3);
+                                    app.scroll_workspace_horizontal(3 * panel_steps);
                                 } else {
-                                    app.scroll_workspace(3);
+                                    app.scroll_workspace(3 * panel_steps);
                                 }
                                 dirty = true;
                             }
@@ -637,23 +760,33 @@ fn run(
                                 mouse.kind,
                                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                             ) {
-                                let now = Instant::now();
-                                let new_notch = last_wheel_event.is_none_or(|last| {
-                                    now.saturating_duration_since(last) >= Duration::from_millis(20)
-                                });
-                                if new_notch {
-                                    last_wheel_event = Some(now);
-                                    if let Some(id) = app.selected_id() {
-                                        let alternate = runtime.is_alternate_screen(id);
-                                        pending_wheel = Some((
-                                            id,
-                                            alternate,
-                                            crossterm::event::MouseEvent {
-                                                column: col,
-                                                row,
-                                                ..mouse
-                                            },
-                                        ));
+                                if let Some(screen) = runtime.wheel_state(id) {
+                                    let input = crossterm::event::MouseEvent {
+                                        column: col,
+                                        row,
+                                        ..mouse
+                                    };
+                                    let delta = wheel_delta.unwrap_or(
+                                        if mouse.kind == MouseEventKind::ScrollUp {
+                                            120
+                                        } else {
+                                            -120
+                                        },
+                                    );
+                                    match wheel.apply(id, screen, input, delta) {
+                                        WheelAction::Scroll(rows) => {
+                                            app.clear_selection();
+                                            runtime.scroll(id, rows);
+                                            dirty = true;
+                                        }
+                                        WheelAction::Send(bytes) => {
+                                            if let Err(err) = runtime.write_raw(id, &bytes) {
+                                                diagnostics::log(format!(
+                                                    "mouse scroll error: {err:#}"
+                                                ));
+                                            }
+                                        }
+                                        WheelAction::None => {}
                                     }
                                 }
                             } else if let Some((mode, encoding)) = inner_mouse {
@@ -722,7 +855,7 @@ fn run(
                         } else {
                             3
                         };
-                        app.scroll_list_horizontal(direction);
+                        app.scroll_list_horizontal(direction * panel_steps);
                         dirty = true;
                     } else if ui::list_contains(area, mouse.column, mouse.row)
                         && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
@@ -737,7 +870,12 @@ fn run(
                         dirty = true;
                     }
                 }
-                Event::Resize(_, _) | Event::FocusGained => dirty = true,
+                Event::FocusLost | Event::Resize(_, _) => {
+                    app.cancel_pointer_drag();
+                    wheel.route = None;
+                    dirty = true;
+                }
+                Event::FocusGained => dirty = true,
                 _ => {}
             }
         }
@@ -1467,6 +1605,93 @@ fn install_panic_hook() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wheel_mouse() -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 5,
+            row: 7,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn wheel_trace_matches_windows_terminal_viewport_rounding_and_bounds() {
+        // The reference coordinates are measured from the top of the buffer,
+        // whereas Perch's scrollback offset is measured from its bottom.
+        for (system_lines, effective_lines) in [(0, 0), (3, 3), (8, 8), (u32::MAX, 24)] {
+            let mut wheel = TerminalWheel {
+                system_lines,
+                ..TerminalWheel::default()
+            };
+            let mut top = 900.0f64;
+            let mut offset = 0;
+            for delta in [
+                20, 20, 20, 20, 20, 20, 120, 120, -120, 360, -35, -85, -960, 120,
+            ]
+            .into_iter()
+            .cycle()
+            .take(1_400)
+            {
+                top = (top - f64::from(effective_lines * delta) / 120.0).clamp(0.0, 900.0);
+                let screen = WheelScreen {
+                    offset,
+                    limit: 900,
+                    height: 24,
+                    mouse: None,
+                    alternate_scroll: false,
+                    application_cursor: false,
+                };
+                if let WheelAction::Scroll(rows) = wheel.apply(1, screen, wheel_mouse(), delta) {
+                    offset = (offset as i32 + rows) as usize;
+                }
+                assert_eq!(
+                    offset,
+                    900 - top.round() as usize,
+                    "line setting {system_lines}, delta {delta}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_routes_mouse_in_either_buffer_and_respects_alternate_scroll() {
+        let mut wheel = TerminalWheel::default();
+        let screen = || WheelScreen {
+            offset: 0,
+            limit: 100,
+            height: 24,
+            mouse: Some(crate::vt::MouseProtocolEncoding::Sgr),
+            alternate_scroll: false,
+            application_cursor: false,
+        };
+        assert!(matches!(
+            wheel.apply(1, screen(), wheel_mouse(), 40),
+            WheelAction::None
+        ));
+        assert!(
+            matches!(wheel.apply(1, screen(), wheel_mouse(), 80), WheelAction::Send(bytes) if bytes == b"\x1b[<64;6;8M")
+        );
+        let alt = WheelScreen {
+            limit: 0,
+            mouse: None,
+            alternate_scroll: true,
+            application_cursor: true,
+            ..screen()
+        };
+        assert!(
+            matches!(wheel.apply(1, alt, wheel_mouse(), -120), WheelAction::Send(bytes) if bytes == b"\x1bOB")
+        );
+        let disabled = WheelScreen {
+            limit: 0,
+            mouse: None,
+            ..screen()
+        };
+        assert!(matches!(
+            wheel.apply(1, disabled, wheel_mouse(), -120),
+            WheelAction::None
+        ));
+    }
 
     #[test]
     fn mouse_over_respects_terminal_area() {

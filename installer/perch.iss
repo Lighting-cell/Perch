@@ -2,7 +2,7 @@
 
 #define MyAppName "Perch"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.3.7"
+  #define MyAppVersion "1.4.0"
 #endif
 #define MyAppExeName "perch.exe"
 

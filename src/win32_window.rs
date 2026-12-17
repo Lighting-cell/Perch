@@ -62,20 +62,20 @@ pub struct Window {
     state: Box<State>,
     terminal: Terminal<TestBackend>,
     previous: Option<Buffer>,
+    previous_rails: [Option<crate::app::HorizontalRail>; 2],
     output_wake: Arc<OwnedHandle>,
     frame_timer: Option<OwnedHandle>,
     pump_deferred: bool,
 }
 
 struct State {
-    events: VecDeque<Event>,
+    events: VecDeque<crate::FrontendInput>,
     closed: bool,
     focused: bool,
     caret_visible: bool,
     caret_anchor: Option<(u16, u16)>,
     high_surrogate: Option<u16>,
     mouse: Option<MouseButton>,
-    wheel: i32,
     pixels: (i32, i32),
     cell: (i32, i32),
     dpi: u32,
@@ -101,7 +101,7 @@ impl State {
         self.caret_anchor = None;
         let size = self.size();
         self.events
-            .push_back(Event::Resize(size.width, size.height));
+            .push_back(Event::Resize(size.width, size.height).into());
     }
 }
 
@@ -132,7 +132,6 @@ impl Window {
             caret_anchor: None,
             high_surrogate: None,
             mouse: None,
-            wheel: 0,
             pixels: (1, 1),
             cell: (9, 19),
             dpi: 96,
@@ -179,6 +178,7 @@ impl Window {
             terminal: Terminal::new(TestBackend::new(size.width, size.height))
                 .expect("in-memory terminal"),
             previous: None,
+            previous_rails: [None, None],
             output_wake,
             frame_timer,
             pump_deferred: false,
@@ -203,7 +203,11 @@ impl Window {
         self.output_wake.clone()
     }
 
-    pub fn next_event(&mut self, timeout: Duration, frame_pending: bool) -> Option<Event> {
+    pub fn next_event(
+        &mut self,
+        timeout: Duration,
+        frame_pending: bool,
+    ) -> Option<crate::FrontendInput> {
         let mut msg = MSG::default();
         let pump_deferred = std::mem::take(&mut self.pump_deferred);
         if self.state.events.is_empty() && !self.state.closed && !pump_deferred {
@@ -288,19 +292,45 @@ impl Window {
         }
         let previous = self.previous.as_mut().expect("previous frame");
         let width = usize::from(size.width);
+        let rails = if app.show_stats || app.focus == crate::app::Focus::NewSession {
+            [None, None]
+        } else {
+            [app.list_rail.get(), app.workspace_rail.get()]
+        };
+        let (rail_track, rail_thumb) = ui::rail_colors(app.config.theme);
         let mut damage = None::<(i32, i32)>;
         let mut scratch = Vec::with_capacity(width);
         let mut advance = Vec::with_capacity(width);
         for (y, row) in buffer.content.chunks_exact(width).enumerate() {
             let old_row = &mut previous.content[y * width..(y + 1) * width];
-            if !full_redraw && old_row == row {
+            let rail_changed = self.previous_rails.iter().zip(rails).any(|(old, new)| {
+                *old != new
+                    && old
+                        .iter()
+                        .chain(new.iter())
+                        .any(|rail| usize::from(rail.y) == y)
+            });
+            if !full_redraw && old_row == row && !rail_changed {
                 continue;
             }
             surface.paint_row(y as i32, row, &mut scratch, &mut advance);
+            for rail in rails
+                .into_iter()
+                .flatten()
+                .filter(|rail| usize::from(rail.y) == y)
+            {
+                surface.paint_rail(
+                    rail,
+                    colors(&row[usize::from(rail.x)]).1,
+                    rail_track,
+                    rail_thumb,
+                );
+            }
             old_row.clone_from_slice(row);
             let y = y as i32 * cell.1;
             damage = Some((damage.map_or(y, |(top, _)| top), y + cell.1));
         }
+        self.previous_rails = rails;
         if let Some((top, bottom)) = damage {
             let rect = RECT {
                 left: 0,
@@ -450,6 +480,38 @@ struct Surface {
 }
 
 impl Surface {
+    fn paint_rail(&self, rail: crate::app::HorizontalRail, bg: u32, track: Color, thumb: Color) {
+        let (w, h) = self.cell;
+        let left = i32::from(rail.x) * w;
+        let top = i32::from(rail.y) * h;
+        let right = left + i32::from(rail.width) * w;
+        let (thumb_left, thumb_width, _) = rail.thumb_geometry(w);
+        let mid = top + h / 2;
+        let fill = |left, top, right, bottom, color| unsafe {
+            SetDCBrushColor(self.dc, color);
+            FillRect(
+                self.dc,
+                &RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+                GetStockObject(DC_BRUSH) as HBRUSH,
+            );
+        };
+        fill(left, top, right, top + h, bg);
+        fill(left, mid, right, mid + 1, color(track, bg));
+        let half = (h / 10).max(1);
+        fill(
+            thumb_left,
+            mid - half,
+            thumb_left + thumb_width,
+            mid + half + 1,
+            color(thumb, bg),
+        );
+    }
+
     fn new(hwnd: HWND, pixels: (i32, i32), cell: (i32, i32)) -> Result<Self> {
         unsafe {
             let display = GetDC(hwnd);
@@ -746,22 +808,22 @@ fn mouse_event(state: &mut State, hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
         WM_MBUTTONDOWN | WM_MBUTTONUP => Some(MouseButton::Middle),
         _ => None,
     };
+    let mut wheel_delta = None;
     let kind = match message {
         WM_MOUSEWHEEL => {
             unsafe {
                 ScreenToClient(hwnd, &mut point);
             }
-            state.wheel += (wp >> 16) as i16 as i32;
-            if state.wheel.abs() < 120 {
+            let delta = (wp >> 16) as i16 as i32;
+            if delta == 0 {
                 return 0;
             }
-            let kind = if state.wheel > 0 {
+            wheel_delta = Some(delta);
+            if delta > 0 {
                 MouseEventKind::ScrollUp
             } else {
                 MouseEventKind::ScrollDown
-            };
-            state.wheel %= 120;
-            kind
+            }
         }
         WM_MOUSEMOVE => state
             .mouse
@@ -778,12 +840,17 @@ fn mouse_event(state: &mut State, hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
         }
     };
     let size = state.size();
-    state.events.push_back(Event::Mouse(MouseEvent {
+    let event = Event::Mouse(MouseEvent {
         kind,
         column: (point.x / state.cell.0).clamp(0, i32::from(size.width) - 1) as u16,
         row: (point.y / state.cell.1).clamp(0, i32::from(size.height) - 1) as u16,
         modifiers: modifiers(),
-    }));
+    });
+    state.events.push_back(crate::FrontendInput {
+        event,
+        wheel_delta,
+        pointer_x: Some((point.x, state.cell.0)),
+    });
     unsafe {
         match kind {
             MouseEventKind::Down(_) => {
@@ -861,7 +928,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         WM_SETFOCUS => {
             state.focused = true;
             state.caret_anchor = None;
-            state.events.push_back(Event::FocusGained);
+            state.events.push_back(Event::FocusGained.into());
             CreateCaret(hwnd, ptr::null_mut(), 2, state.cell.1);
             0
         }
@@ -871,7 +938,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             state.caret_anchor = None;
             state.high_surrogate = None;
             set_ime_position(hwnd, None, state.cell.1);
-            state.events.push_back(Event::FocusLost);
+            state.events.push_back(Event::FocusLost.into());
             DestroyCaret();
             0
         }
@@ -887,17 +954,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     state.cell.1,
                 );
             }
-            state.events.push_back(Event::FocusGained);
+            state.events.push_back(Event::FocusGained.into());
             result
         }
         WM_CAPTURECHANGED => {
-            state.mouse = None;
+            if state.mouse.take().is_some() {
+                state.events.push_back(Event::FocusLost.into());
+            }
             0
         }
         WM_DROPFILES => {
             let paths = dropped_paths(wp as HDROP);
             if !paths.is_empty() {
-                state.events.push_back(Event::Paste(paths));
+                state.events.push_back(Event::Paste(paths).into());
             }
             0
         }
@@ -909,7 +978,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     if message != WM_SYSKEYDOWN || wp as u16 != VK_F4 {
                         state
                             .events
-                            .push_back(Event::Key(KeyEvent::new(code, mods)));
+                            .push_back(Event::Key(KeyEvent::new(code, mods)).into());
                         return 0;
                     }
                 }
@@ -940,7 +1009,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 let mods = modifiers() & KeyModifiers::SHIFT;
                 state
                     .events
-                    .push_back(Event::Key(KeyEvent::new(KeyCode::Char(ch), mods)));
+                    .push_back(Event::Key(KeyEvent::new(KeyCode::Char(ch), mods)).into());
             }
             0
         }
@@ -978,5 +1047,27 @@ mod tests {
             }
         }
         assert!((0..19).any(|y| (9..18).any(|x| unsafe { GetPixel(surface.dc, x, y) } != black)));
+    }
+
+    #[test]
+    fn native_rail_repaints_each_pixel_of_thumb_travel() {
+        let surface = Surface::new(ptr::null_mut(), (180, 19), (9, 19)).unwrap();
+        let mut rail = crate::app::HorizontalRail {
+            x: 0,
+            y: 0,
+            width: 20,
+            thumb_width: 5,
+            max_offset: 135,
+            offset: 0,
+        };
+        let cyan = color(Color::Cyan, 0);
+        for offset in 0..=135 {
+            rail.offset = offset;
+            surface.paint_rail(rail, 0, Color::DarkGray, Color::Cyan);
+            assert_eq!(unsafe { GetPixel(surface.dc, offset as i32, 8) }, cyan);
+            if offset > 0 {
+                assert_eq!(unsafe { GetPixel(surface.dc, offset as i32 - 1, 8) }, 0);
+            }
+        }
     }
 }

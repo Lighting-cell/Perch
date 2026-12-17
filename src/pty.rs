@@ -413,6 +413,24 @@ impl Runtime {
         }
     }
 
+    pub fn wheel_state(&self, id: SessionId) -> Option<crate::WheelScreen> {
+        let parser = self.entries.get(&id)?.term.lock().ok()?;
+        let screen = parser.screen();
+        Some(crate::WheelScreen {
+            offset: screen.scrollback(),
+            limit: if screen.alternate_screen() {
+                0
+            } else {
+                screen.scrollback_len()
+            },
+            height: screen.size().0.get(),
+            mouse: (screen.mouse_protocol_mode() != crate::vt::MouseProtocolMode::None)
+                .then(|| screen.mouse_protocol_encoding()),
+            alternate_scroll: screen.alternate_scroll(),
+            application_cursor: screen.application_cursor(),
+        })
+    }
+
     pub fn is_alternate_screen(&self, id: SessionId) -> bool {
         self.entries
             .get(&id)
@@ -1151,13 +1169,29 @@ mod tests {
     }
 
     fn fixture127(text: &str) -> (Runtime, SessionId) {
-        let (rt, id) = review_finished();
-        let h = rt.term(id).unwrap();
-        {
-            let mut p = h.lock().unwrap();
-            *p = crate::vt::Parser::new(non_zero(4), non_zero(4), 100);
-            p.process(text.as_bytes());
-        }
+        // These parser fixtures inject their own output. A real reader can
+        // append a final ConPTY flush after the fixture has replaced its parser.
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut rt = Runtime::new(tx, 100);
+        let id = 1;
+        let mut parser = crate::vt::Parser::new(non_zero(4), non_zero(4), 100);
+        parser.process(text.as_bytes());
+        rt.entries.insert(
+            id,
+            Entry {
+                writer: None,
+                hpc: None,
+                child: None,
+                job: None,
+                term: Arc::new(Mutex::new(parser)),
+                chat: None,
+                size: (4, 4),
+                output_pending: Arc::new(AtomicBool::new(false)),
+                exit_reported: true,
+                close_at: None,
+                remove_after_cleanup: false,
+            },
+        );
         (rt, id)
     }
     #[test]
@@ -1211,23 +1245,12 @@ mod tests {
     #[test]
     fn check130_search_snapshot_version_cache() {
         let (rt, id) = fixture127("abcdef");
-        let (mut version, width, lines) = rt.search_snapshot(id).unwrap();
+        let (version, width, lines) = rt.search_snapshot(id).unwrap();
         assert_eq!(width, 4);
         assert!(lines[0].0.contains("abcdef"));
-        let mut stable = false;
-        for _ in 0..100 {
-            if rt
-                .search_snapshot_if_changed(id, Some(version), width)
-                .is_none()
-            {
-                stable = true;
-                break;
-            }
-            let snapshot = rt.search_snapshot(id).unwrap();
-            version = snapshot.0;
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(stable, "background reader did not settle");
+        assert!(rt
+            .search_snapshot_if_changed(id, Some(version), width)
+            .is_none());
         let h = rt.term(id).unwrap();
         {
             let mut p = h.lock().unwrap();

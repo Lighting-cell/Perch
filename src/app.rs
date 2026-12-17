@@ -186,14 +186,33 @@ pub struct WorkspaceDrag {
     pub moved: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HorizontalRail {
     pub x: u16,
     pub y: u16,
     pub width: u16,
-    pub thumb: u16,
     pub thumb_width: u16,
     pub max_offset: usize,
+    pub offset: usize,
+}
+
+impl HorizontalRail {
+    pub fn thumb_geometry(self, cell_width: i32) -> (i32, i32, i32) {
+        let start = i32::from(self.x) * cell_width;
+        let travel = i32::from(self.width - self.thumb_width) * cell_width;
+        let left = if self.max_offset == 0 {
+            0
+        } else {
+            ((self.offset.min(self.max_offset) as i64 * i64::from(travel)
+                + self.max_offset as i64 / 2)
+                / self.max_offset as i64) as i32
+        };
+        (
+            start + left,
+            i32::from(self.thumb_width) * cell_width,
+            travel,
+        )
+    }
 }
 
 #[derive(Default)]
@@ -256,7 +275,7 @@ pub struct App {
     pub list_scroll_x: std::cell::Cell<usize>,
     pub list_rail: std::cell::Cell<Option<HorizontalRail>>,
     pub workspace_rail: std::cell::Cell<Option<HorizontalRail>>,
-    horizontal_drag: Option<(bool, u16)>,
+    horizontal_drag: Option<(bool, i32)>,
     pub workspace_drag: Option<WorkspaceDrag>,
     form_submitting: bool,
     pub stats: StatsStore,
@@ -458,11 +477,22 @@ impl App {
         self.list_scroll_x.set(next.max(0) as usize);
     }
 
-    pub fn horizontal_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+    pub fn horizontal_drag_active(&self) -> bool {
+        self.horizontal_drag.is_some()
+    }
+
+    pub fn cancel_pointer_drag(&mut self) {
+        self.horizontal_drag = None;
+        self.workspace_drag = None;
+    }
+
+    pub fn horizontal_mouse(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+        pixel: Option<(i32, i32)>,
+    ) -> bool {
         use crossterm::event::{MouseButton::Left, MouseEventKind::*};
-        if mouse.kind == Up(Left) {
-            return self.horizontal_drag.take().is_some();
-        }
+        let (pointer, cell_width) = pixel.unwrap_or((i32::from(mouse.column), 1));
         if mouse.kind == Down(Left) {
             self.horizontal_drag = None;
             for (workspace, rail) in [
@@ -474,16 +504,17 @@ impl App {
                 if mouse.row != rail.y || mouse.column < rail.x || column >= rail.width {
                     continue;
                 }
-                let grab = if (rail.thumb..rail.thumb + rail.thumb_width).contains(&column) {
-                    self.horizontal_drag = Some((workspace, column - rail.thumb));
+                let (thumb_left, thumb_width, _) = rail.thumb_geometry(cell_width);
+                let grab = if (thumb_left..thumb_left + thumb_width).contains(&pointer) {
+                    self.horizontal_drag = Some((workspace, pointer - thumb_left));
                     return true;
                 } else {
-                    rail.thumb_width / 2
+                    thumb_width / 2
                 };
                 self.horizontal_drag = Some((workspace, grab));
                 break;
             }
-        } else if mouse.kind != Drag(Left) {
+        } else if !matches!(mouse.kind, Drag(Left) | Up(Left)) {
             return false;
         }
         let Some((workspace, grab)) = self.horizontal_drag else {
@@ -495,12 +526,17 @@ impl App {
             (self.list_rail.get(), &self.list_scroll_x)
         };
         if let Some(rail) = rail {
-            let travel = usize::from(rail.width - rail.thumb_width);
+            let (_, _, travel) = rail.thumb_geometry(cell_width);
             if travel > 0 {
-                let left = usize::from(mouse.column.saturating_sub(rail.x).saturating_sub(grab))
-                    .min(travel);
-                offset.set((left * rail.max_offset + travel / 2) / travel);
+                let left = (pointer - i32::from(rail.x) * cell_width - grab).clamp(0, travel);
+                offset.set(
+                    ((i64::from(left) * rail.max_offset as i64 + i64::from(travel) / 2)
+                        / i64::from(travel)) as usize,
+                );
             }
+        }
+        if mouse.kind == Up(Left) {
+            self.horizontal_drag = None;
         }
         true
     }
@@ -2871,9 +2907,9 @@ mod tests {
             x: 2,
             y: 10,
             width: 20,
-            thumb: 0,
             thumb_width: 5,
             max_offset: 60,
+            offset: 0,
         };
         app.list_rail.set(Some(rail));
         app.workspace_rail
@@ -2884,16 +2920,49 @@ mod tests {
                 (MouseEventKind::Drag(MouseButton::Left), 50, row + 1),
                 (MouseEventKind::Up(MouseButton::Left), 50, row + 1),
             ] {
-                assert!(app.horizontal_mouse(MouseEvent {
-                    kind,
-                    column,
-                    row: y,
-                    modifiers: KeyModifiers::NONE
-                }));
+                assert!(app.horizontal_mouse(
+                    MouseEvent {
+                        kind,
+                        column,
+                        row: y,
+                        modifiers: KeyModifiers::NONE
+                    },
+                    None
+                ));
             }
             assert_eq!(app.list_scroll_x.get(), 60);
             assert_eq!(app.workspace_scroll_x.get(), if workspace { 60 } else { 0 });
         }
+    }
+
+    #[test]
+    fn horizontal_drag_follows_subcell_pixels_and_applies_release_position() {
+        use crossterm::event::{MouseButton::Left, MouseEvent, MouseEventKind};
+        let mut app = app_with_sessions(1);
+        app.list_rail.set(Some(HorizontalRail {
+            x: 2,
+            y: 10,
+            width: 20,
+            thumb_width: 5,
+            max_offset: 135,
+            offset: 0,
+        }));
+        let mouse = |kind, pixel: i32| MouseEvent {
+            kind,
+            column: (pixel / 9) as u16,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(app.horizontal_mouse(mouse(MouseEventKind::Down(Left), 24), Some((24, 9))));
+        for pixel in 25..=140 {
+            assert!(
+                app.horizontal_mouse(mouse(MouseEventKind::Drag(Left), pixel), Some((pixel, 9)))
+            );
+            assert_eq!(app.list_scroll_x.get(), (pixel - 24) as usize);
+        }
+        assert!(app.horizontal_mouse(mouse(MouseEventKind::Up(Left), 159), Some((159, 9))));
+        assert_eq!(app.list_scroll_x.get(), 135);
+        assert!(!app.horizontal_drag_active());
     }
 
     #[test]

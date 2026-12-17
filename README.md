@@ -4,7 +4,7 @@
 
 Perch 是用 Rust 编写的终端宿主，支持独立 Win32 窗口和经典终端界面。它通过 Windows ConPTY 承载真实的 cmd 或 PowerShell 进程，并由 Perch 自己解析 VT/ANSI、维护屏幕网格和绘制界面；它不使用 Windows Terminal 作为渲染宿主。Perch 还通过进程树和会话文件显示 Claude Code、Codex、Qoder、Kimi 和 MiniMax Code 的状态。
 
-> 当前版本 v1.3.7（Windows 11 x64）
+> 当前版本 v1.4.0（Windows 11 x64）
 > 终端交互键盘优先；支持 Perch 自定义鼠标模式（拖动选择/复制、右键粘贴、滚轮回滚）与 Windows 原生鼠标模式。
 
 ## 特性
@@ -31,7 +31,7 @@ Perch 是用 Rust 编写的终端宿主，支持独立 Win32 窗口和经典终�
   - 未知/未来的 CLI：不再用长驻进程做模糊兜底；只识别已知进程/cmdline 签名和配置的 `[[providers]]`
   - 识别为 Agent 后，context/额度来自 transcript、statusline、状态文件或 HTTP provider；没有数据源时显示 `ctx —` / `quota N/A`
 - 键盘输入原样转发：方向键区分 application cursor，支持 Alt/Ctrl/F1–F12/粘贴
-- 鼠标默认 Perch 自定义模式：拖动选择/复制、右键粘贴、滚轮回滚；滚轮队列绑定会话与屏幕模式，切换会话/打开弹窗/屏幕模式变化时丢弃过期项并按固定节奏消费，避免触控板突发滚动过快；支持截图后 `Alt+V`、文件拖入/粘贴
+- 鼠标默认 Perch 自定义模式：拖动选择/复制、右键粘贴、按 Windows 系统设置滚动。原生窗口保留触控板的细小滚轮增量，应用请求鼠标上报时轮转交给应用处理。支持截图后 `Alt+V`、文件拖入/粘贴。
 - 10000 行内层滚动缓冲（`scrollback_lines` 可配置）：`Shift+PgUp` / `Shift+PgDn`，输入自动回到底部
 - 工作区：会话列表下方独立文件浏览面板，显示当前会话工作区目录与文件/子文件夹；每 1 秒自动刷新目录内容；单击选中条目并高亮显示，再次点击（或双击）文件夹在面板内进入/文件用系统默认程序打开（docx/pptx/xlsx/pdf/txt/图片等，不弹出资源管理器窗口）；支持鼠标滚轮与 `Shift+滚轮` 横向滚动；内容超出可见区域时显示纵向/横向滚动条；工作区文件或文件夹可直接拖入右侧终端粘贴路径；随选中会话/Agent cwd 实时更新
 - 输入法光标锚点：终端隐藏光标或全屏 TUI 下仍把物理光标锚定到终端输入位置，中文输入法候选框跟随右侧终端输入区；焦点离开输入区时取消旧 composition，避免候选框漂移到会话区
@@ -58,7 +58,7 @@ Perch 是用 Rust 编写的终端宿主，支持独立 Win32 窗口和经典终�
 从 GitHub Releases 下载：
 
 ```text
-Perch-Setup-1.3.7-x64.exe
+Perch-Setup-1.4.0-x64.exe
 ```
 
 双击安装即可。安装器为 per-user，不要求管理员权限，默认安装到：
@@ -70,7 +70,7 @@ Perch-Setup-1.3.7-x64.exe
 静默安装：
 
 ```powershell
-Perch-Setup-1.3.7-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+Perch-Setup-1.4.0-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
 卸载：Windows 设置 → 应用 → Perch，或运行安装目录下的 `unins000.exe`。
@@ -112,7 +112,7 @@ Shell、OpenConsole 和 Agent 的资源另计。后台持续输出时，Perch �
 | `Shift+PgUp` / `Shift+PgDn` | 查看内层滚动缓冲 |
 | 鼠标左键拖动 | 选择文本，松开后复制到剪贴板；状态栏显示字符数 |
 | 鼠标右键（终端内） | 粘贴剪贴板：图片保存为临时 PNG 后粘贴路径，文件粘贴路径，文本粘贴文本 |
-| 鼠标滚轮 | 终端区滚轮始终用于页面滚动：普通 shell 读取 Windows 系统“每次滚动行数”设置（`SPI_GETWHEELSCROLLLINES`，默认 3 行/格）并按 12ms 节流接受滚轮刻度；alternate screen/全屏 Agent TUI 发送 PageUp/PageDown 页面滚轮（约 30ms/步），Agent 鼠标上报不再吞掉滚轮；队列项绑定会话/屏幕模式，切换会话或打开弹窗时取消；工作区面板滚轮独立滚动文件列表 |
+| 鼠标滚轮 | 终端区遵循 Windows 每格行数或整页滚动设置。应用请求鼠标上报时接收 VT 滚轮事件。备用屏幕的交替滚动模式使用方向键，按住 Shift 可绕过应用鼠标上报。工作区独立滚动文件列表 |
 | `Ctrl+V` / `Alt+V` | 粘贴；`Alt+V` 优先尝试剪贴板图片（截图） |
 | `Ctrl+Shift+C` | 复制当前选中文本 |
 | `Ctrl+Shift+A`（终端） | 复制当前会话整段输出（回滚缓冲 + 可见屏幕） |
@@ -130,7 +130,7 @@ Shell、OpenConsole 和 Agent 的资源另计。后台持续输出时，Perch �
 
 - 会话列表有编号；1–9 为青色，可直接用 `Alt+1..9` 快切，10 以后为灰色，仅支持方向键选择。
 - 鼠标点击左侧会话列表即可把焦点切到列表并选中对应会话；点击右侧终端区域即切回终端焦点。
-- 终端焦点下单击：普通 shell 会把光标移动到点击所在行对应列（同输入行）；支持鼠标上报的 Agent TUI（SGR/传统鼠标协议）会收到原始点击和拖拽事件，滚轮始终由 Perch 接管为页面滚动；拖动仍可选择复制。
+- 普通 Shell 在输入行单击可移动光标，拖动可选择复制。启用鼠标上报的 Agent TUI 可接收点击、拖动和滚轮事件。会话区与工作区底部的横向滑块可拖动，Win32 窗口按像素定位滑块。
 - 等待输入统一使用黄色 `●` 指示符；提醒未查看时通过窗口闪烁和状态栏提示，不再显示 `!`。
 - 中文输入法：终端焦点（包括 Agent 隐藏光标时）、新建会话输入框、搜索栏和重命名/备注栏都会把终端物理光标放到对应位置，避免 IME 候选框飘到左侧。
 - 纯 shell（未进入 Agent）：状态为“空闲”，第二行显示 cwd，不显示 ctx 行/不播放动效；顶部条也显示 cwd 而不是 `ctx —`；在 shell 内 `cd` 后 cwd 会跟随 shell 进程实际目录更新。
@@ -475,7 +475,7 @@ v1.3.6 通过格式检查、Clippy 和 274 项主程序测试、1 项 `perch-ope
 
 ```powershell
 $env:PERCH_CERT_THUMBPRINT = "证书 SHA1 指纹"
-powershell -NoProfile -File scripts\sign-release.ps1 -Path target\dist\Perch-Setup-1.3.7-x64.exe
+powershell -NoProfile -File scripts\sign-release.ps1 -Path target\dist\Perch-Setup-1.4.0-x64.exe
 ```
 
 需要 Windows SDK 的 `signtool.exe`。没有证书和 signtool 时无法完成真实代码签名。
@@ -487,7 +487,7 @@ powershell -NoProfile -File scripts\sign-release.ps1 -Path target\dist\Perch-Set
 ```powershell
 cargo test --workspace --locked
 cargo build --release --locked
-cargo xtask dist --version 1.3.7
+cargo xtask dist --version 1.4.0
 ```
 
 产物：
@@ -495,8 +495,8 @@ cargo xtask dist --version 1.3.7
 ```text
 target\release\perch.exe
 target\release\perch-window.exe
-target\dist\Perch-Setup-1.3.7-x64.exe
-target\dist\Perch-Setup-1.3.7-x64.exe.sha256
+target\dist\Perch-Setup-1.4.0-x64.exe
+target\dist\Perch-Setup-1.4.0-x64.exe.sha256
 ```
 
 GitHub Actions：
