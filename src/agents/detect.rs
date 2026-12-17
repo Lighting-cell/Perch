@@ -1,6 +1,6 @@
 use super::process::{normalize_cwd, ProcRow};
 use crate::config::ProviderPattern;
-use crate::session::AgentKind;
+use crate::session::{AgentKind, ConnectionKind};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -13,6 +13,87 @@ pub struct AgentMatch {
     pub evidence: String,
     pub cwd: Option<PathBuf>,
     pub started_at: SystemTime,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectionMatch {
+    pub kind: ConnectionKind,
+    pub pid: u32,
+    pub evidence: String,
+}
+
+/// Finds an active remote/virtual shell below the Perch-owned shell.  This is
+/// deliberately independent of Agent detection: an Agent may be running over
+/// SSH, and a plain shell may enter SSH/WSL/Docker without an Agent.
+pub fn detect_connection_with(rows: &[ProcRow], shell_pid: u32) -> Option<ConnectionMatch> {
+    let mut children: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(parent) = row.ppid {
+            children.entry(parent).or_default().push(index);
+        }
+    }
+    let mut queue = VecDeque::from([(shell_pid, 0u8)]);
+    let mut seen = HashSet::new();
+    let mut best: Option<(ConnectionMatch, u8)> = None;
+    while let Some((pid, depth)) = queue.pop_front() {
+        if depth >= 6 || !seen.insert(pid) {
+            continue;
+        }
+        let Some(kids) = children.get(&pid) else {
+            continue;
+        };
+        for &index in kids {
+            let row = &rows[index];
+            let child_depth = depth + 1;
+            if let Some((kind, evidence)) = connection_signature(row) {
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|(_, previous_depth)| child_depth < *previous_depth);
+                if replace {
+                    best = Some((
+                        ConnectionMatch {
+                            kind,
+                            pid: row.pid,
+                            evidence,
+                        },
+                        child_depth,
+                    ));
+                }
+            }
+            queue.push_back((row.pid, child_depth));
+        }
+    }
+    best.map(|(connection, _)| connection)
+}
+
+fn connection_signature(row: &ProcRow) -> Option<(ConnectionKind, String)> {
+    let base = row.exe.trim_end_matches(".exe");
+    let cmd = &row.cmdline;
+    if matches!(base, "ssh" | "plink" | "tsh" | "mosh" | "telnet" | "sftp") {
+        return Some((ConnectionKind::Ssh, format!("exe={}", row.exe)));
+    }
+    if base == "wsl" || base.starts_with("wsl-") {
+        return Some((ConnectionKind::Wsl, format!("exe={}", row.exe)));
+    }
+    if base == "docker" && cmdline_has_token(cmd, "exec") {
+        return Some((
+            ConnectionKind::Docker,
+            format!("exe={} cmdline=exec", row.exe),
+        ));
+    }
+    if base == "kubectl" && cmdline_has_token(cmd, "exec") {
+        return Some((
+            ConnectionKind::Remote,
+            format!("exe={} cmdline=exec", row.exe),
+        ));
+    }
+    if cmdline_has_token(cmd, "enter-pssession")
+        || cmdline_has_token(cmd, "new-pssession")
+        || cmdline_has_token(cmd, "invoke-command")
+    {
+        return Some((ConnectionKind::Remote, format!("cmdline={}", cmd)));
+    }
+    None
 }
 
 pub fn detect_agent_with(
@@ -258,6 +339,26 @@ mod tests {
         assert_eq!(
             detected.cwd.as_deref(),
             Some(std::path::Path::new(r"D:\work\project"))
+        );
+    }
+
+    #[test]
+    fn detects_ssh_and_virtual_shell_connections() {
+        let rows = vec![
+            row(100, None, "powershell.exe", "powershell.exe"),
+            row(101, Some(100), "ssh.exe", "ssh user@example.com"),
+        ];
+        let connection = detect_connection_with(&rows, 100).unwrap();
+        assert_eq!(connection.kind, ConnectionKind::Ssh);
+        assert_eq!(connection.pid, 101);
+
+        let rows = vec![
+            row(100, None, "cmd.exe", "cmd.exe"),
+            row(102, Some(100), "wsl.exe", "wsl.exe -d Ubuntu"),
+        ];
+        assert_eq!(
+            detect_connection_with(&rows, 100).unwrap().kind,
+            ConnectionKind::Wsl
         );
     }
 

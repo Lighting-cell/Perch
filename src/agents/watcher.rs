@@ -1,4 +1,4 @@
-use super::detect::detect_agent_with;
+use super::detect::{detect_agent_with, detect_connection_with, ConnectionMatch};
 use super::probe::{claude, codex, kimi, mcode, qoder, ProbeAttach};
 use super::process::{normalize_cwd, ProcRow, ProcessTable};
 use super::transcript::TranscriptWatch;
@@ -6,7 +6,7 @@ use super::{Observation, SessionUpdate};
 use crate::config::ProviderPattern;
 use crate::diagnostics;
 use crate::metrics::{parse_status_json, AccountQuota, AgentMetrics, MetricsSource};
-use crate::session::{AgentKind, SessionId, SessionState};
+use crate::session::{AgentKind, ConnectionKind, SessionId, SessionState};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -39,6 +39,16 @@ pub enum WatchEvent {
     AgentCwd {
         id: SessionId,
         cwd: PathBuf,
+    },
+    ResumeCommand {
+        id: SessionId,
+        command: String,
+    },
+    Connection {
+        id: SessionId,
+        kind: Option<ConnectionKind>,
+        pid: Option<u32>,
+        evidence: String,
     },
     AgentExited {
         id: SessionId,
@@ -77,6 +87,7 @@ struct WatchState {
     agent_started_at: SystemTime,
     agent_cwd: Option<PathBuf>,
     agent: Option<super::detect::AgentMatch>,
+    connection: Option<ConnectionMatch>,
     probe: Option<ProbeKind>,
     transcript: Option<TranscriptWatch>,
     attached_birth_cutoff: Option<SystemTime>,
@@ -166,6 +177,7 @@ fn run(
                         agent_started_at: started_at,
                         agent_cwd: None,
                         agent: None,
+                        connection: None,
                         probe: None,
                         transcript: None,
                         attached_birth_cutoff: None,
@@ -242,6 +254,23 @@ fn poll_processes(
     providers: &[ProviderPattern],
 ) {
     for (id, state) in states.iter_mut() {
+        let connection = detect_connection_with(rows, state.shell_pid);
+        let connection_identity =
+            |match_: Option<&ConnectionMatch>| match_.map(|match_| (match_.kind, match_.pid));
+        if connection_identity(state.connection.as_ref())
+            != connection_identity(connection.as_ref())
+        {
+            let _ = events.send(WatchEvent::Connection {
+                id: *id,
+                kind: connection.as_ref().map(|match_| match_.kind),
+                pid: connection.as_ref().map(|match_| match_.pid),
+                evidence: connection
+                    .as_ref()
+                    .map(|match_| match_.evidence.clone())
+                    .unwrap_or_default(),
+            });
+            state.connection = connection;
+        }
         if let Some(row) = rows.iter().find(|row| row.pid == state.shell_pid) {
             if let Some(cwd) = row.cwd.as_deref().map(normalize_cwd) {
                 if !same_path(&state.cwd, &cwd) {
@@ -446,6 +475,9 @@ fn poll_transcripts(
                     }
                     send_update(*id, update, state, events);
                 }
+                if let Some(command) = resume_command(kind, &watch.path) {
+                    let _ = events.send(WatchEvent::ResumeCommand { id: *id, command });
+                }
                 state.transcript = Some(watch);
             } else if !state.attach_failure_logged {
                 state.attach_failure_logged = true;
@@ -497,6 +529,70 @@ fn probe_candidates(kind: ProbeKind, since: SystemTime, cwd: &Path) -> Vec<PathB
         ProbeKind::Qoder => qoder::candidates(since, cwd),
         ProbeKind::MiniMaxCode => mcode::candidates(since, cwd),
     }
+}
+
+fn resume_command(kind: ProbeKind, path: &Path) -> Option<String> {
+    match kind {
+        // Codex stores a timestamped rollout filename, while `codex resume`
+        // expects the UUID from session_meta. Fall back to the filename for
+        // older fixtures that do not contain metadata.
+        ProbeKind::Codex => codex_resume_id(path).map(|id| format!("codex resume {id}")),
+        // Claude Code uses the JSONL file stem as its session id.
+        ProbeKind::Claude => path
+            .file_stem()
+            .map(|id| id.to_string_lossy())
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("claude --resume {id}")),
+        // The other adapters do not have a stable, documented CLI resume
+        // contract; leave them as a clean shell rather than guessing.
+        ProbeKind::Kimi | ProbeKind::Qoder | ProbeKind::MiniMaxCode => None,
+    }
+}
+
+fn codex_resume_id(path: &Path) -> Option<String> {
+    if let Ok(file) = std::fs::File::open(path) {
+        use std::io::{BufRead, BufReader};
+        for line in BufReader::new(file).lines().take(32).flatten() {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if value.get("type").and_then(serde_json::Value::as_str) != Some("session_meta") {
+                continue;
+            }
+            let Some(payload) = value.get("payload") else {
+                continue;
+            };
+            for key in ["session_id", "id"] {
+                if let Some(id) = payload
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+
+    let stem = path.file_stem()?.to_string_lossy();
+    if stem.is_empty() {
+        return None;
+    }
+    let groups: Vec<&str> = stem.split('-').collect();
+    if groups.len() >= 5 {
+        let tail = &groups[groups.len() - 5..];
+        let valid = [8, 4, 4, 4, 12]
+            .into_iter()
+            .zip(tail)
+            .all(|(length, group)| {
+                group.len() == length && group.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
+        if valid {
+            return Some(tail.join("-"));
+        }
+    }
+    Some(stem.into_owned())
 }
 
 fn attach_probe(
@@ -734,6 +830,7 @@ mod tests {
             agent_started_at: SystemTime::now(),
             agent_cwd: None,
             agent: None,
+            connection: None,
             probe: None,
             transcript: transcript.map(|path| TranscriptWatch {
                 path,
@@ -787,6 +884,24 @@ mod tests {
                 &owners
             ),
             Some(a)
+        );
+    }
+
+    #[test]
+    fn resume_command_uses_codex_session_meta_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("rollout-2026-12-17T17-00-24-01a2833b-317a-7453-bc7e-3de31930764d.jsonl");
+        std::fs::write(
+            &path,
+            r#"{"type":"session_meta","payload":{"session_id":"01a2833b-317a-7453-bc7e-3de31930764d"}}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resume_command(ProbeKind::Codex, &path).as_deref(),
+            Some("codex resume 01a2833b-317a-7453-bc7e-3de31930764d")
         );
     }
 
@@ -996,6 +1111,8 @@ mod tests {
                 custom_title: Some("old-title".into()),
                 note: Some("previous note".into()),
                 chat_id: Some(42),
+                was_agent: false,
+                resume_command: None,
             }],
             recent_cwds: vec![PathBuf::from("D:/old-project")],
         })
@@ -1048,6 +1165,8 @@ mod tests {
                 custom_title: Some("original".into()),
                 note: Some("note".into()),
                 chat_id: Some(10),
+                was_agent: false,
+                resume_command: None,
             }],
             recent_cwds: vec![],
         };
@@ -1691,6 +1810,8 @@ mod tests {
             custom_title: None,
             note: Some(note.to_string()),
             chat_id: id,
+            was_agent: false,
+            resume_command: None,
         }
     }
 

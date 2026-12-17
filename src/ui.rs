@@ -458,6 +458,46 @@ fn draw_scrollbar(
     ))
 }
 
+fn draw_horizontal_scrollbar(
+    frame: &mut Frame,
+    area: Rect,
+    total: usize,
+    viewport: usize,
+    offset: usize,
+    theme: Theme,
+) {
+    if area.width == 0 || area.height == 0 || viewport == 0 || total <= viewport {
+        return;
+    }
+    let width = area.width as usize;
+    let max_offset = total - viewport;
+    let thumb_len = ((viewport * width) / total).max(1).min(width);
+    let thumb_span = width - thumb_len;
+    let thumb_left = offset.min(max_offset) * thumb_span / max_offset;
+    let mut cells = Vec::with_capacity(width);
+    for index in 0..width {
+        if index >= thumb_left && index < thumb_left + thumb_len {
+            cells.push(Span::styled("█", Style::default().fg(theme.accent_cyan)));
+        } else {
+            cells.push(Span::styled("─", Style::default().fg(theme.border_idle)));
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(cells)), area);
+}
+
+fn line_display_width(line: &Line<'_>) -> usize {
+    line.spans
+        .iter()
+        .map(|span| display_width_usize(&span.content))
+        .sum()
+}
+
+fn display_width_usize(text: &str) -> usize {
+    text.chars()
+        .map(|character| if (character as u32) >= 0x1100 { 2 } else { 1 })
+        .sum()
+}
+
 fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
     let theme = theme(app.config.theme);
     let focused = app.focus == Focus::List;
@@ -519,10 +559,7 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
         let collapsed = app.is_project_collapsed(first);
         let count = group.len();
         let icon = if collapsed { "▸" } else { "▾" };
-        let label = format!(
-            " {icon} {} ({count})",
-            truncate(&first.effective_cwd().display().to_string(), 34)
-        );
+        let label = format!(" {icon} {} ({count})", first.effective_cwd().display());
         flat.push((
             None,
             Line::from(Span::styled(
@@ -565,15 +602,24 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
             }
         }
     }
-    let viewport = inner.height as usize;
     let total = flat.len();
-    let scrollable = total > viewport && inner.width >= 3;
-    let content_width = if scrollable {
-        inner.width.saturating_sub(1)
-    } else {
-        inner.width
-    };
-    let content_area = Rect::new(inner.x, inner.y, content_width, inner.height);
+    let max_width = flat
+        .iter()
+        .map(|(_, line)| line_display_width(line))
+        .max()
+        .unwrap_or(0);
+    let mut horizontal = max_width > usize::from(inner.width);
+    let mut vertical = total > inner.height.saturating_sub(u16::from(horizontal)) as usize;
+    let mut content_width = inner.width.saturating_sub(u16::from(vertical));
+    horizontal = max_width > usize::from(content_width);
+    vertical = total > inner.height.saturating_sub(u16::from(horizontal)) as usize;
+    content_width = inner.width.saturating_sub(u16::from(vertical));
+    let viewport_height = inner.height.saturating_sub(u16::from(horizontal));
+    let viewport = viewport_height as usize;
+    let max_scroll_x = max_width.saturating_sub(usize::from(content_width));
+    let scroll_x = app.list_scroll_x.get().min(max_scroll_x);
+    app.list_scroll_x.set(scroll_x);
+    let content_area = Rect::new(inner.x, inner.y, content_width, viewport_height);
     let selected_start = flat
         .iter()
         .position(|(id, _)| *id == Some(app.selected))
@@ -604,14 +650,27 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
         .map(|(row, (id, _))| (inner.y + row as u16, *id))
         .collect();
     *app.list_hit_rows.borrow_mut() = hit_rows;
-    frame.render_widget(Paragraph::new(Text::from(visible)), content_area);
-    if scrollable {
+    frame.render_widget(
+        Paragraph::new(Text::from(visible)).scroll((0, scroll_x.min(u16::MAX as usize) as u16)),
+        content_area,
+    );
+    if vertical {
         draw_scrollbar(
             frame,
-            Rect::new(inner.x + inner.width - 1, inner.y, 1, inner.height),
+            Rect::new(inner.x + inner.width - 1, inner.y, 1, viewport_height),
             total,
             viewport,
             offset,
+            theme,
+        );
+    }
+    if horizontal {
+        draw_horizontal_scrollbar(
+            frame,
+            Rect::new(inner.x, inner.y + inner.height - 1, content_width, 1),
+            max_width,
+            usize::from(content_width),
+            scroll_x,
             theme,
         );
     }
@@ -710,7 +769,7 @@ fn session_lines(
     } else {
         session.activity.summary.clone()
     };
-    let summary_text = match session
+    let mut summary_text = match session
         .note
         .as_deref()
         .map(str::trim)
@@ -719,8 +778,11 @@ fn session_lines(
         Some(note) => format!("{base_summary} · {note}"),
         None => base_summary,
     };
+    if session.connection.is_remote() {
+        summary_text = format!("[{}] {summary_text}", session.connection.label());
+    }
     let summary = Line::from(vec![Span::styled(
-        format!("  {}", truncate(&summary_text, 38)),
+        format!("  {}", summary_text),
         Style::default().fg(theme.text_secondary),
     )]);
     let (mut metrics_text, context_color) = if let Some(context) = session.metrics.context {
@@ -756,7 +818,6 @@ fn session_lines(
             metrics_text.push_str(model);
         }
     }
-    metrics_text = truncate(&metrics_text, LIST_WIDTH as usize - 5);
     let mut rows = vec![Line::from(head), summary];
     let show_metrics = session.agent.is_known()
         || session.metrics.context.is_some()
@@ -781,7 +842,11 @@ fn draw_terminal(frame: &mut Frame, app: &App, rt: &Runtime, area: Rect, native:
             } else {
                 session.spec.shell.label().to_string()
             };
-            let mut parts = vec![agent_title.clone()];
+            let mut parts = vec![if session.connection.is_remote() {
+                format!("{} · {}", session.connection.label(), agent_title)
+            } else {
+                agent_title.clone()
+            }];
             if active_agent {
                 if let Some(api_provider) = &session.metrics.api_provider {
                     if !api_provider.eq_ignore_ascii_case(&agent_title) {
@@ -963,8 +1028,6 @@ fn draw_workspace(frame: &mut Frame, app: &App, area: Rect) {
         .fg(theme.accent_cyan)
         .add_modifier(Modifier::BOLD);
     let path = app.workspace.current.display().to_string();
-    let path_budget = (inner.width as usize).saturating_sub(4).max(4);
-    let shown_path = truncate_path(&path, path_budget);
     let path_line = Line::from(vec![
         Span::styled(
             " ▸ ",
@@ -972,11 +1035,15 @@ fn draw_workspace(frame: &mut Frame, app: &App, area: Rect) {
                 .fg(theme.accent_cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(shown_path, path_style),
+        Span::styled(path.clone(), path_style),
     ]);
+    let path_area = Rect::new(inner.x, inner.y, inner.width, 1);
     frame.render_widget(
-        Paragraph::new(path_line),
-        Rect::new(inner.x, inner.y, inner.width, 1),
+        Paragraph::new(path_line).scroll((
+            0,
+            app.workspace_scroll_x.get().min(u16::MAX as usize) as u16,
+        )),
+        path_area,
     );
 
     let list_area = Rect::new(
@@ -989,31 +1056,65 @@ fn draw_workspace(frame: &mut Frame, app: &App, area: Rect) {
         app.workspace_page_rows.set(0);
         return;
     }
-    let rows = list_area.height as usize;
-    app.workspace_page_rows.set(rows);
     let total = app.workspace.items.len();
+    let max_width = app
+        .workspace
+        .items
+        .iter()
+        .map(|item| {
+            let hint = if item.parent { 8 } else { 0 };
+            display_width_usize(&item.name) + 4 + hint
+        })
+        .max()
+        .unwrap_or(0)
+        .max(display_width_usize(&path) + 3);
+    let mut horizontal = max_width > usize::from(list_area.width);
+    let mut vertical = total > list_area.height.saturating_sub(u16::from(horizontal)) as usize;
+    let mut content_width = list_area.width.saturating_sub(u16::from(vertical));
+    horizontal = max_width > usize::from(content_width);
+    vertical = total > list_area.height.saturating_sub(u16::from(horizontal)) as usize;
+    content_width = list_area.width.saturating_sub(u16::from(vertical));
+    let content_height = list_area.height.saturating_sub(u16::from(horizontal));
+    let rows = content_height as usize;
+    app.workspace_page_rows.set(rows);
     let max_scroll = total.saturating_sub(rows);
     let scroll = app.workspace_scroll.get().min(max_scroll);
     if scroll != app.workspace_scroll.get() {
         app.workspace_scroll.set(scroll);
     }
+    let max_scroll_x = max_width.saturating_sub(usize::from(content_width));
+    let scroll_x = app.workspace_scroll_x.get().min(max_scroll_x);
+    app.workspace_scroll_x.set(scroll_x);
 
     if total == 0 {
         let empty = Paragraph::new(Line::from(Span::styled(
             "  空目录",
             Style::default().fg(theme.text_muted),
-        )));
-        frame.render_widget(empty, list_area);
+        )))
+        .scroll((0, scroll_x.min(u16::MAX as usize) as u16));
+        let content_area = Rect::new(list_area.x, list_area.y, content_width, content_height);
+        app.workspace_content_bounds
+            .set(Some((content_area.x, content_area.x + content_area.width)));
+        frame.render_widget(empty, content_area);
+        if horizontal {
+            draw_horizontal_scrollbar(
+                frame,
+                Rect::new(
+                    list_area.x,
+                    list_area.y + list_area.height - 1,
+                    content_width,
+                    1,
+                ),
+                max_width,
+                usize::from(content_width),
+                scroll_x,
+                theme,
+            );
+        }
         return;
     }
 
-    let scrollable = total > rows && list_area.width >= 3;
-    let content_width = if scrollable {
-        list_area.width.saturating_sub(1)
-    } else {
-        list_area.width
-    };
-    let content_area = Rect::new(list_area.x, list_area.y, content_width, list_area.height);
+    let content_area = Rect::new(list_area.x, list_area.y, content_width, content_height);
     app.workspace_content_bounds
         .set(Some((content_area.x, content_area.x + content_area.width)));
     let mut lines = Vec::with_capacity(rows);
@@ -1033,8 +1134,7 @@ fn draw_workspace(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             ("· ", theme.text_muted, theme.status_fg)
         };
-        let budget = (content_width as usize).saturating_sub(4).max(4);
-        let shown_name = truncate_path(&item.name, budget);
+        let shown_name = item.name.clone();
         let (icon_style, name_style, hint_style) = if selected {
             let base = Style::default()
                 .bg(theme.highlight_bg)
@@ -1056,19 +1156,14 @@ fn draw_workspace(frame: &mut Frame, app: &App, area: Rect) {
             spans.push(Span::styled("  返回上级", hint_style));
         }
         let line = if selected {
-            let line_width: u16 = spans
+            let line_width: usize = spans
                 .iter()
-                .map(|span| {
-                    span.content
-                        .chars()
-                        .map(|ch| if (ch as u32) >= 0x1100 { 2u16 } else { 1u16 })
-                        .sum::<u16>()
-                })
+                .map(|span| display_width_usize(&span.content))
                 .sum();
-            let pad = content_width.saturating_sub(line_width);
+            let pad = usize::from(content_width).saturating_sub(line_width);
             if pad > 0 {
                 spans.push(Span::styled(
-                    " ".repeat(pad as usize),
+                    " ".repeat(pad),
                     Style::default().bg(theme.highlight_bg),
                 ));
             }
@@ -1079,12 +1174,15 @@ fn draw_workspace(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(line);
     }
     drop(hits);
-    frame.render_widget(Paragraph::new(Text::from(lines)), content_area);
-    if scrollable {
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).scroll((0, scroll_x.min(u16::MAX as usize) as u16)),
+        content_area,
+    );
+    if vertical {
         let bar_x = list_area.x + list_area.width - 1;
         if let Some((top, bottom)) = draw_scrollbar(
             frame,
-            Rect::new(bar_x, list_area.y, 1, list_area.height),
+            Rect::new(bar_x, list_area.y, 1, content_height),
             total,
             rows,
             scroll,
@@ -1093,18 +1191,21 @@ fn draw_workspace(frame: &mut Frame, app: &App, area: Rect) {
             app.workspace_scrollbar.set(Some((bar_x, top, bottom)));
         }
     }
-}
-
-fn truncate_path(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_string();
+    if horizontal {
+        draw_horizontal_scrollbar(
+            frame,
+            Rect::new(
+                list_area.x,
+                list_area.y + list_area.height - 1,
+                content_width,
+                1,
+            ),
+            max_width,
+            usize::from(content_width),
+            scroll_x,
+            theme,
+        );
     }
-    if max_chars <= 1 {
-        return "…".to_string();
-    }
-    let tail: String = text.chars().skip(count - (max_chars - 1)).collect();
-    format!("…{tail}")
 }
 
 fn screen_lines(
@@ -1488,8 +1589,8 @@ fn wrap_display_width(text: &str, max_width: usize) -> Vec<String> {
 
 fn draw_stats(frame: &mut Frame, app: &App, area: Rect) {
     let theme = theme(app.config.theme);
-    let width = area.width.saturating_sub(4).clamp(30, 140).min(area.width);
-    let height = area.height.saturating_sub(2).clamp(8, 28).min(area.height);
+    let width = area.width.saturating_sub(4).clamp(30, 180).min(area.width);
+    let height = area.height.saturating_sub(2).clamp(8, 48).min(area.height);
     if width == 0 || height == 0 {
         return;
     }
@@ -1585,6 +1686,40 @@ fn draw_stats(frame: &mut Frame, app: &App, area: Rect) {
         }
     }
     raw.push((
+        format!(" 最近 Shell 命令（共 {} 条）", app.stats.commands.len()),
+        head_style,
+    ));
+    if app.stats.commands.is_empty() {
+        raw.push((
+            "   暂无 Shell 命令记录（在普通 shell 中按 Enter 提交命令后自动记录）".to_string(),
+            muted_style,
+        ));
+    } else {
+        for command in app.stats.commands.iter().rev() {
+            let age = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .ok()
+                .map(|now| now.as_secs().saturating_sub(command.at))
+                .unwrap_or(0);
+            let name = command
+                .session_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("shell");
+            raw.push((
+                format!(
+                    "  {}  {} · {} · {}  {}",
+                    format_reset(Duration::from_secs(age)),
+                    command.shell,
+                    name,
+                    command.cwd,
+                    command.command
+                ),
+                detail_style,
+            ));
+        }
+    }
+    raw.push((
         format!(" 最近工具调用（共 {} 条）", app.stats.tools.len()),
         head_style,
     ));
@@ -1626,8 +1761,15 @@ fn draw_stats(frame: &mut Frame, app: &App, area: Rect) {
     let max_text_width = width.saturating_sub(4) as usize;
     let mut lines: Vec<Line> = Vec::new();
     for (text, style) in raw {
-        for chunk in wrap_display_width(&text, max_text_width) {
-            lines.push(Line::from(Span::styled(chunk, style)));
+        let mut split = text.split(['\r', '\n']).peekable();
+        while let Some(physical) = split.next() {
+            let chunks = wrap_display_width(physical, max_text_width);
+            for chunk in chunks {
+                lines.push(Line::from(Span::styled(chunk, style)));
+            }
+            if split.peek().is_some() && physical.is_empty() {
+                lines.push(Line::from(Span::styled(String::new(), style)));
+            }
         }
     }
     let viewport = inner.height as usize;

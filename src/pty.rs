@@ -154,7 +154,7 @@ impl Runtime {
     }
 
     pub fn spawn(&mut self, spec: SessionSpec, cols: u16, rows: u16) -> Result<Session> {
-        self.spawn_internal(spec, cols, rows, false, None)
+        self.spawn_internal(spec, cols, rows, false, None, false)
     }
 
     pub fn spawn_restored(
@@ -163,8 +163,9 @@ impl Runtime {
         cols: u16,
         rows: u16,
         archive_id: Option<u32>,
+        replay_chat: bool,
     ) -> Result<Session> {
-        self.spawn_internal(spec, cols, rows, true, archive_id)
+        self.spawn_internal(spec, cols, rows, true, archive_id, replay_chat)
     }
 
     fn spawn_internal(
@@ -174,6 +175,7 @@ impl Runtime {
         rows: u16,
         restore_chat: bool,
         restore_archive: Option<u32>,
+        replay_chat: bool,
     ) -> Result<Session> {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
@@ -209,7 +211,7 @@ impl Runtime {
             self.allocate_archive()
         };
         if let Some(archive_id) = archive_id {
-            if restore_chat {
+            if restore_chat && replay_chat {
                 if !crate::chat::archive_exists(archive_id) {
                     crate::diagnostics::log(format!(
                         "chat archive missing for restored session: archive_id={archive_id}"
@@ -224,7 +226,10 @@ impl Runtime {
             }
         }
         let opened = archive_id.and_then(|archive_id| {
-            crate::chat::ChatSink::open(archive_id, restore_chat)
+            // A shell restored from an Agent keeps the archive id for continuity,
+            // but starts a new segment instead of appending shell output to the
+            // old Agent screen when replay_chat is disabled.
+            crate::chat::ChatSink::open(archive_id, restore_chat && replay_chat)
                 .map(|sink| (archive_id, Arc::new(Mutex::new(sink))))
         });
         let (archive_id, chat_sink) = match opened {
@@ -376,6 +381,10 @@ impl Runtime {
             self.write(id, &bytes)?;
         }
         Ok(())
+    }
+
+    pub fn write_shift_enter(&mut self, id: SessionId) -> Result<()> {
+        self.write_raw(id, &crate::term::encode_shift_enter())
     }
 
     pub fn write_paste(&mut self, id: SessionId, text: &str) -> Result<()> {

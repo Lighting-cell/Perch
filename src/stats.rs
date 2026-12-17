@@ -38,12 +38,26 @@ pub struct ToolCallEntry {
     pub detail: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CommandEntry {
+    pub at: u64,
+    #[serde(default)]
+    pub session_name: Option<String>,
+    #[serde(default)]
+    pub shell: String,
+    #[serde(default)]
+    pub cwd: String,
+    pub command: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StatsStore {
     #[serde(default)]
     pub entries: Vec<StatsEntry>,
     #[serde(default)]
     pub tools: Vec<ToolCallEntry>,
+    #[serde(default)]
+    pub commands: Vec<CommandEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,6 +89,17 @@ impl StatsStore {
         if self.tools.len() > 500 {
             let overflow = self.tools.len() - 500;
             self.tools.drain(..overflow);
+        }
+    }
+
+    pub fn record_command(&mut self, entry: CommandEntry) {
+        if entry.command.trim().is_empty() {
+            return;
+        }
+        self.commands.push(entry);
+        if self.commands.len() > 500 {
+            let overflow = self.commands.len() - 500;
+            self.commands.drain(..overflow);
         }
     }
 
@@ -173,6 +198,11 @@ fn merge_stats(mut old: StatsStore, new: &StatsStore) -> StatsStore {
             old.tools.push(tool.clone());
         }
     }
+    for command in &new.commands {
+        if !old.commands.contains(command) {
+            old.commands.push(command.clone());
+        }
+    }
     if old.entries.len() > 1000 {
         let overflow = old.entries.len() - 1000;
         old.entries.drain(..overflow);
@@ -180,6 +210,10 @@ fn merge_stats(mut old: StatsStore, new: &StatsStore) -> StatsStore {
     if old.tools.len() > 500 {
         let overflow = old.tools.len() - 500;
         old.tools.drain(..overflow);
+    }
+    if old.commands.len() > 500 {
+        let overflow = old.commands.len() - 500;
+        old.commands.drain(..overflow);
     }
     old
 }
@@ -403,5 +437,37 @@ mod tests {
         assert_eq!(store.tools.len(), 500);
         assert_eq!(store.tools.first().unwrap().at, 10);
         assert_eq!(store.tools.last().unwrap().detail, "cmd 509");
+    }
+
+    #[test]
+    fn records_shell_commands_and_trims_history() {
+        let mut store = StatsStore::default();
+        store.record_command(CommandEntry {
+            at: 1,
+            session_name: Some("build".into()),
+            shell: "PowerShell".into(),
+            cwd: "D:/work/project".into(),
+            command: "cargo test".into(),
+        });
+        store.record_command(CommandEntry {
+            at: 2,
+            session_name: None,
+            shell: "cmd".into(),
+            cwd: ".".into(),
+            command: "   ".into(),
+        });
+        assert_eq!(store.commands.len(), 1);
+        assert_eq!(store.commands[0].cwd, "D:/work/project");
+        for index in 0..510 {
+            store.record_command(CommandEntry {
+                at: index + 10,
+                session_name: None,
+                shell: "cmd".into(),
+                cwd: ".".into(),
+                command: format!("echo {index}"),
+            });
+        }
+        assert_eq!(store.commands.len(), 500);
+        assert_eq!(store.commands.first().unwrap().command, "echo 10");
     }
 }

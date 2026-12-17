@@ -1,6 +1,6 @@
 use super::{
-    attach_file, matching_project_dirs, one_line, read_header_lines, recent_in_project_dirs,
-    tail_lines, ProbeAttach, LATEST_SCAN_BYTES,
+    attach_file, matching_project_dirs, one_line, one_line_full, read_header_lines,
+    recent_in_project_dirs, tail_lines, ProbeAttach, LATEST_SCAN_BYTES,
 };
 use crate::agents::transcript::{home_dir, TranscriptWatch};
 use crate::agents::{Observation, SessionUpdate};
@@ -424,7 +424,11 @@ fn parse_assistant(value: &Value) -> Option<Observation> {
     Some(Observation {
         state,
         activity: Activity {
-            summary: one_line(&activity_summary, 80),
+            summary: if summary.tool_name.is_some() {
+                one_line_full(&activity_summary)
+            } else {
+                one_line(&activity_summary, 80)
+            },
             tool: summary.tool_name,
             last_at: None,
         },
@@ -522,6 +526,21 @@ mod tests {
         assert_eq!(observation.state, SessionState::Running);
         assert_eq!(observation.activity.tool.as_deref(), Some("Bash"));
         assert!(observation.activity.summary.contains("cargo test"));
+    }
+
+    #[test]
+    fn tool_use_keeps_full_command_for_history() {
+        let command = "echo ".to_string() + &"x".repeat(120);
+        let line = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "name": "Bash", "input": {"command": command}}]
+            }
+        })
+        .to_string();
+        let observation = parse_line(&line).unwrap();
+        assert!(observation.activity.summary.contains(&command));
     }
 
     #[test]

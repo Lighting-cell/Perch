@@ -323,7 +323,8 @@ impl Window {
             }
         }
         let cursor = app.frame_cursor.get();
-        self.update_caret(cursor.or(app.ime_anchor.get()), cursor.is_some());
+        let anchor = cursor.or(app.ime_anchor.get());
+        self.update_caret(anchor, cursor.is_some());
         Ok(())
     }
 
@@ -341,26 +342,27 @@ impl Window {
                         y: i32::from(y) * h,
                     };
                     SetCaretPos(point.x, point.y);
-                    let context = ImmGetContext(self.hwnd);
-                    if !context.is_null() {
-                        let composition = COMPOSITIONFORM {
-                            dwStyle: CFS_POINT,
-                            ptCurrentPos: point,
-                            ..Default::default()
-                        };
-                        ImmSetCompositionWindow(context, &composition);
-                        let candidate = CANDIDATEFORM {
-                            dwStyle: CFS_CANDIDATEPOS,
-                            ptCurrentPos: POINT {
-                                x: point.x,
-                                y: point.y + h,
-                            },
-                            ..Default::default()
-                        };
-                        ImmSetCandidateWindow(context, &candidate);
-                        ImmReleaseContext(self.hwnd, context);
-                    }
+                    set_ime_position(self.hwnd, Some(point), h);
+                } else {
+                    // A stale composition anchor makes the IME candidate fall back
+                    // to the last console caret, which is often in the session list.
+                    // Move both IME windows off-screen whenever focus leaves an
+                    // editable terminal/status field.
+                    set_ime_position(self.hwnd, None, h);
                 }
+            } else if let Some((x, y)) = anchor {
+                // Re-apply on every frame so an IME that starts composition between
+                // two paints cannot keep a stale/default candidate position.
+                set_ime_position(
+                    self.hwnd,
+                    Some(POINT {
+                        x: i32::from(x) * w,
+                        y: i32::from(y) * h,
+                    }),
+                    h,
+                );
+            } else {
+                set_ime_position(self.hwnd, None, h);
             }
             if self.state.caret_visible != visible {
                 self.state.caret_visible = visible;
@@ -371,6 +373,41 @@ impl Window {
                 }
             }
         }
+    }
+}
+
+fn set_ime_position(hwnd: HWND, point: Option<POINT>, cell_height: i32) {
+    unsafe {
+        let context = ImmGetContext(hwnd);
+        if context.is_null() {
+            return;
+        }
+        if point.is_none() {
+            // Cancel a composition as soon as the UI no longer has an input
+            // field. This prevents the IME from retaining the previous
+            // terminal caret while the session/workspace panes have focus.
+            ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        }
+        let point = point.unwrap_or(POINT {
+            x: -32768,
+            y: -32768,
+        });
+        let composition = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: point,
+            ..Default::default()
+        };
+        ImmSetCompositionWindow(context, &composition);
+        let candidate = CANDIDATEFORM {
+            dwStyle: CFS_CANDIDATEPOS,
+            ptCurrentPos: POINT {
+                x: point.x,
+                y: point.y + cell_height,
+            },
+            ..Default::default()
+        };
+        ImmSetCandidateWindow(context, &candidate);
+        ImmReleaseContext(hwnd, context);
     }
 }
 
@@ -823,6 +860,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         }
         WM_SETFOCUS => {
             state.focused = true;
+            state.caret_anchor = None;
             state.events.push_back(Event::FocusGained);
             CreateCaret(hwnd, ptr::null_mut(), 2, state.cell.1);
             0
@@ -832,14 +870,25 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             state.caret_visible = false;
             state.caret_anchor = None;
             state.high_surrogate = None;
+            set_ime_position(hwnd, None, state.cell.1);
             state.events.push_back(Event::FocusLost);
             DestroyCaret();
             0
         }
         WM_IME_STARTCOMPOSITION | WM_INPUTLANGCHANGE => {
-            state.caret_anchor = None;
+            let result = DefWindowProcW(hwnd, message, wp, lp);
+            if let Some((x, y)) = state.caret_anchor {
+                set_ime_position(
+                    hwnd,
+                    Some(POINT {
+                        x: x as i32 * state.cell.0,
+                        y: y as i32 * state.cell.1,
+                    }),
+                    state.cell.1,
+                );
+            }
             state.events.push_back(Event::FocusGained);
-            DefWindowProcW(hwnd, message, wp, lp)
+            result
         }
         WM_CAPTURECHANGED => {
             state.mouse = None;

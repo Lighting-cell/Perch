@@ -63,6 +63,19 @@ pub(super) fn read_header_lines(path: &std::path::Path, max_bytes: u64) -> Vec<S
 }
 
 pub(super) fn one_line(text: &str, max_chars: usize) -> String {
+    let compact = one_line_full(text);
+    let trimmed = compact.trim();
+    let mut result: String = trimmed.chars().take(max_chars).collect();
+    if trimmed.chars().count() > max_chars {
+        result.push('…');
+    }
+    result
+}
+
+/// Flatten a transcript value without truncating its command or path. Tool
+/// history wraps this value in the statistics panel, so truncating it here
+/// would permanently discard part of the recorded tool call.
+pub(super) fn one_line_full(text: &str) -> String {
     let mut compact = String::with_capacity(text.len());
     let mut last_space = false;
     for ch in text.chars() {
@@ -76,12 +89,7 @@ pub(super) fn one_line(text: &str, max_chars: usize) -> String {
         compact.push(ch);
         last_space = false;
     }
-    let trimmed = compact.trim();
-    let mut result: String = trimmed.chars().take(max_chars).collect();
-    if trimmed.chars().count() > max_chars {
-        result.push('…');
-    }
-    result
+    compact.trim().to_string()
 }
 
 pub(super) fn encoded_project_dir(path: &Path) -> String {

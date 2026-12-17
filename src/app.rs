@@ -3,8 +3,10 @@ use crate::config::Config;
 use crate::keys;
 use crate::metrics::{AccountQuota, AgentMetrics};
 use crate::persist::{self, SessionStore, StoredSession};
-use crate::session::{AgentKind, Session, SessionId, SessionSpec, SessionState, ShellKind};
-use crate::stats::{self, StatsEntry, StatsStore, ToolCallEntry};
+use crate::session::{
+    AgentKind, ConnectionKind, Session, SessionId, SessionSpec, SessionState, ShellKind,
+};
+use crate::stats::{self, CommandEntry, StatsEntry, StatsStore, ToolCallEntry};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -114,7 +116,7 @@ struct StatsFingerprint {
 
 pub enum Action {
     Spawn(SessionSpec),
-    SpawnRestored(SessionSpec, Option<u32>),
+    SpawnRestored(SessionSpec, Option<u32>, bool),
     Key(KeyEvent),
     Paste(String),
     Scroll { id: SessionId, delta: i32 },
@@ -177,6 +179,13 @@ pub struct WorkspaceState {
     last_refresh: Option<Instant>,
 }
 
+#[derive(Clone, Debug)]
+pub struct WorkspaceDrag {
+    pub index: usize,
+    pub path: PathBuf,
+    pub moved: bool,
+}
+
 impl WorkspaceState {
     fn new(root: PathBuf) -> Self {
         Self {
@@ -214,16 +223,20 @@ pub struct App {
     pub workspace: WorkspaceState,
     pub workspace_selected: Option<PathBuf>,
     pub workspace_scroll: std::cell::Cell<usize>,
+    pub workspace_scroll_x: std::cell::Cell<usize>,
     pub workspace_page_rows: std::cell::Cell<usize>,
     pub workspace_hit_rows: std::cell::RefCell<Vec<(u16, Option<usize>)>>,
     pub workspace_scrollbar: std::cell::Cell<Option<(u16, u16, u16)>>,
     pub workspace_content_bounds: std::cell::Cell<Option<(u16, u16)>>,
+    pub list_scroll_x: std::cell::Cell<usize>,
+    pub workspace_drag: Option<WorkspaceDrag>,
     form_submitting: bool,
     pub stats: StatsStore,
     pub stats_dirty: bool,
     pub stats_pending_written: bool,
     stats_last: HashMap<SessionId, (Instant, StatsFingerprint)>,
     last_tools: HashMap<SessionId, (String, String)>,
+    command_buffers: HashMap<SessionId, String>,
     pending_notifications: Vec<SessionId>,
     pub update_notice: Option<String>,
     retained_sessions: Vec<StoredSession>,
@@ -264,16 +277,20 @@ impl App {
             workspace: WorkspaceState::new(PathBuf::new()),
             workspace_selected: None,
             workspace_scroll: std::cell::Cell::new(0),
+            workspace_scroll_x: std::cell::Cell::new(0),
             workspace_page_rows: std::cell::Cell::new(0),
             workspace_hit_rows: std::cell::RefCell::new(Vec::new()),
             workspace_scrollbar: std::cell::Cell::new(None),
             workspace_content_bounds: std::cell::Cell::new(None),
+            list_scroll_x: std::cell::Cell::new(0),
+            workspace_drag: None,
             form_submitting: false,
             stats: StatsStore::default(),
             stats_dirty: false,
             stats_pending_written: false,
             stats_last: HashMap::new(),
             last_tools: HashMap::new(),
+            command_buffers: HashMap::new(),
             pending_notifications: Vec::new(),
             update_notice: None,
             retained_sessions: Vec::new(),
@@ -308,11 +325,15 @@ impl App {
             self.workspace = WorkspaceState::new(root);
             self.workspace_selected = None;
             self.workspace_scroll.set(0);
+            self.workspace_scroll_x.set(0);
+            self.workspace_drag = None;
             changed = true;
         } else if !self.workspace.current.is_dir() {
             self.workspace.current = self.workspace.root.clone();
             self.workspace_selected = None;
             self.workspace_scroll.set(0);
+            self.workspace_scroll_x.set(0);
+            self.workspace_drag = None;
             changed = true;
         }
         let due = changed
@@ -395,6 +416,48 @@ impl App {
             .set(next.clamp(0, max_scroll as i32) as usize);
     }
 
+    pub fn scroll_workspace_horizontal(&mut self, delta: i32) {
+        let next = self.workspace_scroll_x.get() as i32 + delta;
+        self.workspace_scroll_x.set(next.max(0) as usize);
+    }
+
+    pub fn scroll_list_horizontal(&mut self, delta: i32) {
+        let next = self.list_scroll_x.get() as i32 + delta;
+        self.list_scroll_x.set(next.max(0) as usize);
+    }
+
+    pub fn begin_workspace_drag(&mut self, index: usize) -> bool {
+        let Some(item) = self.workspace.items.get(index) else {
+            return false;
+        };
+        if !item.path.exists() {
+            return false;
+        }
+        self.workspace_drag = Some(WorkspaceDrag {
+            index,
+            path: item.path.clone(),
+            moved: false,
+        });
+        true
+    }
+
+    pub fn mark_workspace_dragged(&mut self) {
+        if let Some(drag) = self.workspace_drag.as_mut() {
+            drag.moved = true;
+        }
+    }
+
+    pub fn take_workspace_drop(&mut self) -> Option<PathBuf> {
+        self.workspace_drag
+            .take()
+            .filter(|drag| drag.moved)
+            .map(|drag| drag.path)
+    }
+
+    pub fn cancel_workspace_drag(&mut self) -> Option<usize> {
+        self.workspace_drag.take().map(|drag| drag.index)
+    }
+
     #[cfg(test)]
     pub fn workspace_target_at(&self, row: u16) -> Option<Option<usize>> {
         if self
@@ -465,6 +528,7 @@ impl App {
             self.workspace.current = item.path.clone();
             self.workspace_selected = None;
             self.workspace_scroll.set(0);
+            self.workspace_scroll_x.set(0);
             self.reload_workspace();
             self.status = format!("工作区: {}", self.workspace.current.display());
             return Ok(None);
@@ -612,6 +676,8 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') if plain => {
                 self.move_selection_visible(1);
             }
+            KeyCode::Left if plain => self.scroll_list_horizontal(-4),
+            KeyCode::Right if plain => self.scroll_list_horizontal(4),
             KeyCode::Enter if self.selected_id().is_some() => {
                 self.focus = Focus::Terminal;
                 self.clear_selected_alert();
@@ -628,10 +694,56 @@ impl App {
             .find(|cwd| cwd.is_dir())
             .cloned()
             .unwrap_or_else(|| self.config.resolved_cwd());
-        self.status = format!("在最近目录打开会话: {}", cwd.display());
+        let resume = self
+            .sessions
+            .iter()
+            .rev()
+            .find(|session| {
+                same_path(session.effective_cwd(), &cwd)
+                    && session
+                        .resume_command
+                        .as_deref()
+                        .is_some_and(|command| !command.trim().is_empty())
+            })
+            .and_then(|session| {
+                session
+                    .resume_command
+                    .clone()
+                    .map(|command| (session.spec.shell, command))
+            })
+            .or_else(|| {
+                self.retained_sessions
+                    .iter()
+                    .rev()
+                    .find(|session| {
+                        same_path(&session.cwd, &cwd)
+                            && session
+                                .resume_command
+                                .as_deref()
+                                .is_some_and(|command| !command.trim().is_empty())
+                    })
+                    .and_then(|session| {
+                        session
+                            .resume_command
+                            .clone()
+                            .map(|command| (session.shell, command))
+                    })
+            });
+        let command = resume
+            .as_ref()
+            .map(|(_, command)| command.clone())
+            .unwrap_or_default();
+        let shell = resume
+            .map(|(shell, _)| shell)
+            .unwrap_or(self.config.default_shell);
+        self.status = if !command.is_empty() {
+            format!("在最近目录恢复 Agent 子会话: {}", command)
+        } else {
+            format!("在最近目录打开会话: {}", cwd.display())
+        };
         vec![Action::Spawn(SessionSpec {
-            shell: self.config.default_shell,
-            command: String::new(),
+            shell,
+            command,
             cwd,
         })]
     }
@@ -656,7 +768,11 @@ impl App {
         if let Some(session) = self.sessions.get_mut(self.selected) {
             session.waiting_alert = false;
         }
-        if key.code == KeyCode::Enter && !key.modifiers.contains(KeyModifiers::ALT) {
+        if key.code == KeyCode::Enter
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT)
+        {
             if let Some(session) = self.sessions.get_mut(self.selected) {
                 session.note_agent_submitted(Instant::now());
             }
@@ -790,7 +906,8 @@ impl App {
     }
 
     fn add_recent_cwd(&mut self, cwd: PathBuf) {
-        self.recent_cwds.retain(|existing| existing != &cwd);
+        self.recent_cwds
+            .retain(|existing| !same_path(existing, &cwd));
         self.recent_cwds.insert(0, cwd);
         self.recent_cwds.truncate(10);
     }
@@ -1315,6 +1432,7 @@ impl App {
         let ids: HashSet<SessionId> = self.sessions.iter().map(|session| session.id).collect();
         self.stats_last.retain(|id, _| ids.contains(id));
         self.last_tools.retain(|id, _| ids.contains(id));
+        self.command_buffers.retain(|id, _| ids.contains(id));
     }
 
     pub fn take_notifications(&mut self) -> Vec<SessionId> {
@@ -1351,10 +1469,14 @@ impl App {
         cwd: Option<std::path::PathBuf>,
     ) {
         let mut changed_cwd = false;
+        let mut detected_cwd = None;
+        let mut changed_agent = false;
         if let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) {
             if session.state.is_terminal() {
                 return;
             }
+            changed_agent =
+                session.agent != agent || !session.agent_active || session.agent_pid != Some(pid);
             session.metrics = AgentMetrics::default();
             session.quota = None;
             session.activity = crate::session::Activity::default();
@@ -1364,28 +1486,64 @@ impl App {
             session.state = SessionState::WaitingInput;
             session.agent = agent;
             session.agent_active = true;
+            session.was_agent = true;
             session.agent_pid = Some(pid);
             session.agent_cwd = None;
             if let Some(cwd) = cwd {
-                session.set_agent_cwd(cwd);
-                changed_cwd = true;
+                if !session
+                    .agent_cwd
+                    .as_deref()
+                    .is_some_and(|current| same_path(current, &cwd))
+                {
+                    session.set_agent_cwd(cwd.clone());
+                    detected_cwd = Some(cwd);
+                    changed_cwd = true;
+                }
             }
         }
-        if changed_cwd {
+        if changed_cwd || changed_agent {
+            if let Some(cwd) = detected_cwd {
+                self.add_recent_cwd(cwd);
+            }
             self.expand_selected_project_if_collapsed();
             self.store_dirty = true;
+        }
+    }
+
+    pub fn apply_resume_command(&mut self, id: SessionId, command: String) {
+        if let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) {
+            if session.resume_command.as_deref() != Some(command.as_str()) {
+                session.resume_command = Some(command);
+                self.store_dirty = true;
+            }
+        }
+    }
+
+    pub fn apply_connection(&mut self, id: SessionId, kind: Option<ConnectionKind>) {
+        if let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) {
+            let kind = kind.unwrap_or_default();
+            if session.connection != kind {
+                session.connection = kind;
+                self.store_dirty = true;
+            }
         }
     }
 
     pub fn apply_agent_cwd(&mut self, id: SessionId, cwd: std::path::PathBuf) {
         let mut changed = false;
         if let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) {
-            if !session.state.is_terminal() {
-                session.set_agent_cwd(cwd);
+            if !session.state.is_terminal()
+                && !session
+                    .agent_cwd
+                    .as_deref()
+                    .is_some_and(|current| same_path(current, &cwd))
+            {
+                session.set_agent_cwd(cwd.clone());
                 changed = true;
             }
         }
         if changed {
+            self.add_recent_cwd(cwd);
             self.expand_selected_project_if_collapsed();
             self.store_dirty = true;
         }
@@ -1409,6 +1567,7 @@ impl App {
             }
         }
         self.last_tools.remove(&id);
+        self.command_buffers.remove(&id);
         self.expand_selected_project_if_collapsed();
         self.store_dirty = true;
     }
@@ -1416,12 +1575,18 @@ impl App {
     pub fn apply_shell_cwd(&mut self, id: SessionId, cwd: std::path::PathBuf) {
         let mut changed = false;
         if let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) {
-            if !session.state.is_terminal() {
-                session.set_shell_cwd(cwd);
+            if !session.state.is_terminal()
+                && !session
+                    .shell_cwd
+                    .as_deref()
+                    .is_some_and(|current| same_path(current, &cwd))
+            {
+                session.set_shell_cwd(cwd.clone());
                 changed = true;
             }
         }
         if changed {
+            self.add_recent_cwd(cwd);
             self.expand_selected_project_if_collapsed();
             self.store_dirty = true;
         }
@@ -1431,6 +1596,90 @@ impl App {
         let now = std::time::Instant::now();
         if let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) {
             session.note_agent_submitted(now);
+        }
+    }
+
+    pub fn record_key_input(&mut self, id: SessionId, key: KeyEvent) {
+        let Some(session) = self.sessions.iter().find(|session| session.id == id) else {
+            return;
+        };
+        if session_is_agent(session) {
+            return;
+        }
+        match key.code {
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.command_buffers.entry(id).or_default().push(c);
+            }
+            KeyCode::Backspace => {
+                self.command_buffers.entry(id).or_default().pop();
+            }
+            KeyCode::Tab if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.command_buffers.entry(id).or_default().push('\t')
+            }
+            KeyCode::Enter if !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.commit_command_buffer(id);
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.command_buffers.entry(id).or_default().clear();
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.command_buffers.entry(id).or_default().clear();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn record_paste_input(&mut self, id: SessionId, text: &str, commit_lines: bool) {
+        let Some(session) = self.sessions.iter().find(|session| session.id == id) else {
+            return;
+        };
+        if session_is_agent(session) {
+            return;
+        }
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut parts = normalized.split('\n').peekable();
+        while let Some(part) = parts.next() {
+            self.command_buffers.entry(id).or_default().push_str(part);
+            if parts.peek().is_some() {
+                if commit_lines {
+                    self.commit_command_buffer(id);
+                } else {
+                    self.command_buffers.entry(id).or_default().push('\n');
+                }
+            }
+        }
+    }
+
+    fn commit_command_buffer(&mut self, id: SessionId) {
+        let command = self.command_buffers.remove(&id).unwrap_or_default();
+        let command = command.trim().to_string();
+        if command.is_empty() {
+            return;
+        }
+        let Some(session) = self.sessions.iter().find(|session| session.id == id) else {
+            return;
+        };
+        let session_name = session
+            .custom_title
+            .clone()
+            .or_else(|| session.metrics.session_name.clone());
+        let shell = session.spec.shell.label().to_string();
+        let cwd = session.effective_cwd().display().to_string();
+        let connection = connection_kind_from_command(&command);
+        self.stats.record_command(CommandEntry {
+            at: stats::now_epoch(),
+            session_name,
+            shell,
+            cwd,
+            command,
+        });
+        self.stats_dirty = true;
+        if let Some(connection) = connection {
+            self.apply_connection(id, Some(connection));
         }
     }
 
@@ -1662,6 +1911,7 @@ impl App {
         }
         self.pending_notifications.retain(|pending| *pending != id);
         self.last_tools.remove(&id);
+        self.command_buffers.remove(&id);
         self.store_dirty = true;
     }
 
@@ -1674,6 +1924,7 @@ impl App {
         persist::note_removed(&removed);
         self.sessions.remove(index);
         self.last_tools.remove(&id);
+        self.command_buffers.remove(&id);
         self.stats_last.remove(&id);
         if self
             .selection
@@ -1740,7 +1991,66 @@ fn session_to_stored(session: &Session) -> StoredSession {
         custom_title: session.custom_title.clone(),
         note: session.note.clone(),
         chat_id: session.chat_id,
+        was_agent: session.was_agent
+            || session.agent.is_known()
+            || command_starts_agent(&session.spec.command),
+        resume_command: session.resume_command.clone(),
     }
+}
+
+fn command_starts_agent(command: &str) -> bool {
+    let first = command
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_matches(['"', '\'']);
+    let name = std::path::Path::new(first)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "codex" | "claude" | "qoder" | "kimi" | "mcode" | "mcode-tools" | "minimax-code"
+    )
+}
+
+fn connection_kind_from_command(command: &str) -> Option<ConnectionKind> {
+    let lower = command.to_ascii_lowercase();
+    let mut tokens = lower.split_whitespace();
+    let first = tokens.next().unwrap_or_default().trim_matches(['"', '\'']);
+    let name = std::path::Path::new(first)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or(first)
+        .trim_end_matches(".exe");
+    if matches!(name, "ssh" | "plink" | "tsh" | "mosh" | "telnet" | "sftp") {
+        return Some(ConnectionKind::Ssh);
+    }
+    if name == "wsl" || name.starts_with("wsl-") {
+        return Some(ConnectionKind::Wsl);
+    }
+    if name == "docker" && tokens.any(|token| token.trim_matches(['"', '\'']) == "exec") {
+        return Some(ConnectionKind::Docker);
+    }
+    if name == "kubectl" && tokens.any(|token| token.trim_matches(['"', '\'']) == "exec") {
+        return Some(ConnectionKind::Remote);
+    }
+    if lower.split_whitespace().any(|token| {
+        matches!(
+            token.trim_matches(['"', '\'']),
+            "enter-pssession" | "new-pssession" | "invoke-command"
+        )
+    }) {
+        return Some(ConnectionKind::Remote);
+    }
+    None
+}
+
+pub(crate) fn session_is_agent(session: &Session) -> bool {
+    session.agent_active
+        || (matches!(session.agent, AgentKind::Unknown)
+            && command_starts_agent(&session.spec.command))
 }
 
 fn workspace_file_openable(path: &std::path::Path) -> bool {
@@ -1799,6 +2109,15 @@ fn workspace_file_openable(path: &std::path::Path) -> bool {
             | "hpp"
             | "java"
     )
+}
+
+fn same_path(left: &std::path::Path, right: &std::path::Path) -> bool {
+    let normalize = |path: &std::path::Path| {
+        path.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase()
+    };
+    normalize(left) == normalize(right)
 }
 
 fn quota_is_newer(candidate: &AccountQuota, current: &AccountQuota) -> bool {
@@ -2248,6 +2567,134 @@ mod tests {
     }
 
     #[test]
+    fn recent_open_resumes_agent_for_the_same_directory() {
+        let mut app = app_with_sessions(0);
+        let dir = tempfile::tempdir().unwrap();
+        app.recent_cwds.push(dir.path().to_path_buf());
+        app.set_retained_sessions(vec![StoredSession {
+            shell: ShellKind::PowerShell,
+            command: "codex".into(),
+            cwd: dir.path().to_path_buf(),
+            custom_title: None,
+            note: None,
+            chat_id: Some(7),
+            was_agent: true,
+            resume_command: Some("codex resume 01a2833b-317a-7453-bc7e-3de31930764d".into()),
+        }]);
+        let actions = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Spawn(SessionSpec { command, cwd, .. })]
+                if command == "codex resume 01a2833b-317a-7453-bc7e-3de31930764d"
+                    && cwd == dir.path()
+        ));
+        if let [Action::Spawn(SessionSpec { shell, .. })] = actions.as_slice() {
+            assert_eq!(*shell, ShellKind::PowerShell);
+        }
+    }
+
+    #[test]
+    fn shell_command_history_keeps_cwd_and_ignores_agent_input() {
+        let mut app = app_with_sessions(1);
+        app.apply_shell_cwd(1, "D:/work/project".into());
+        for character in "cargo test".chars() {
+            app.record_key_input(
+                1,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+            );
+        }
+        app.record_key_input(1, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.stats.commands.len(), 1);
+        assert_eq!(app.stats.commands[0].command, "cargo test");
+        assert_eq!(app.stats.commands[0].cwd, "D:/work/project");
+
+        app.record_paste_input(1, "echo one\necho two\n", true);
+        assert_eq!(app.stats.commands.len(), 3);
+        app.record_paste_input(1, "echo three\necho four", false);
+        assert_eq!(app.stats.commands.len(), 3);
+        app.record_key_input(1, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.stats.commands.len(), 4);
+        assert_eq!(
+            app.stats.commands.last().unwrap().command,
+            "echo three\necho four"
+        );
+
+        app.apply_agent(1, AgentKind::Codex, 100, None);
+        app.record_key_input(1, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        app.record_key_input(1, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.stats.commands.len(), 4);
+
+        app.apply_agent_exited(1);
+        for character in "echo after-agent".chars() {
+            app.record_key_input(
+                1,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+            );
+        }
+        app.record_key_input(1, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.stats.commands.last().unwrap().command,
+            "echo after-agent"
+        );
+    }
+
+    #[test]
+    fn shell_commands_mark_remote_connection_types() {
+        let mut app = app_with_sessions(1);
+        for character in "ssh user@example.com".chars() {
+            app.record_key_input(
+                1,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+            );
+        }
+        app.record_key_input(1, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.sessions[0].connection, ConnectionKind::Ssh);
+
+        app.sessions[0].connection = ConnectionKind::Local;
+        for character in "Enter-PSSession -ComputerName server".chars() {
+            app.record_key_input(
+                1,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+            );
+        }
+        app.record_key_input(1, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.sessions[0].connection, ConnectionKind::Remote);
+    }
+
+    #[test]
+    fn shell_shift_enter_still_commits_history() {
+        let mut app = app_with_sessions(1);
+        for character in "echo line".chars() {
+            app.record_key_input(
+                1,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+            );
+        }
+        app.record_key_input(1, KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(app.stats.commands.last().unwrap().command, "echo line");
+    }
+
+    #[test]
+    fn direct_agent_command_is_saved_without_waiting_for_watcher() {
+        let mut app = app_with_sessions(1);
+        app.sessions[0].spec.command = "codex --yolo".into();
+        let snapshot = app.store_snapshot();
+        assert!(snapshot.sessions[0].was_agent);
+    }
+
+    #[test]
+    fn shift_enter_does_not_mark_agent_submission() {
+        let mut app = app_with_sessions(1);
+        app.focus = Focus::Terminal;
+        app.apply_agent(1, AgentKind::Codex, 100, None);
+        let actions = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert!(
+            matches!(actions.as_slice(), [Action::Key(key)] if key.modifiers.contains(KeyModifiers::SHIFT))
+        );
+        assert!(app.sessions[0].pending_running_until.is_none());
+    }
+
+    #[test]
     fn stats_sampling_records_changes() {
         let mut app = app_with_sessions(1);
         app.apply_agent(1, AgentKind::Codex, 100, None);
@@ -2458,6 +2905,8 @@ mod tests {
             custom_title: Some("Offline".into()),
             note: Some("mount later".into()),
             chat_id: Some(9),
+            was_agent: false,
+            resume_command: None,
         }]);
         let snapshot = a.store_snapshot();
         assert_eq!(snapshot.sessions.len(), 2);

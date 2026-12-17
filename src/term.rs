@@ -94,6 +94,12 @@ pub fn encode_key(key: KeyEvent, mode: InputMode) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// CSI-u encoding used by modern TUIs for a multiline (Shift+Enter) submit.
+/// A plain Enter remains CR so ordinary shells keep their normal behavior.
+pub fn encode_shift_enter() -> Vec<u8> {
+    b"\x1b[13;2u".to_vec()
+}
+
 fn push_cursor_seq(
     final_byte: u8,
     application_cursor: bool,
@@ -251,6 +257,11 @@ mod tests {
     fn paste_normalizes_windows_newlines() {
         assert_eq!(encode_paste("a\r\nb\nc", false), b"a\rb\rc".to_vec());
         assert_eq!(encode_paste("x", true), b"\x1b[200~x\x1b[201~".to_vec());
+    }
+
+    #[test]
+    fn shift_enter_uses_csi_u() {
+        assert_eq!(encode_shift_enter(), b"\x1b[13;2u".to_vec());
     }
 
     #[test]

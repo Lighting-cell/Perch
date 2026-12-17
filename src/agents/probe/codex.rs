@@ -1,4 +1,7 @@
-use super::{attach_file, one_line, read_header_lines, tail_lines, ProbeAttach, LATEST_SCAN_BYTES};
+use super::{
+    attach_file, one_line, one_line_full, read_header_lines, tail_lines, ProbeAttach,
+    LATEST_SCAN_BYTES,
+};
 use crate::agents::codex_threads::codex_thread_name;
 use crate::agents::transcript::{home_dir, TranscriptWatch};
 use crate::agents::{Observation, SessionUpdate};
@@ -809,7 +812,7 @@ fn parse_response_item(payload: &Value) -> Option<Observation> {
             Some(Observation {
                 state: SessionState::Running,
                 activity: Activity {
-                    summary: one_line(&summary, 80),
+                    summary: one_line_full(&summary),
                     tool: Some(name),
                     last_at: None,
                 },
@@ -877,6 +880,22 @@ mod tests {
         assert_eq!(observation.state, SessionState::Running);
         assert_eq!(observation.activity.tool.as_deref(), Some("shell"));
         assert!(observation.activity.summary.contains("cargo"));
+    }
+
+    #[test]
+    fn function_call_keeps_full_arguments_for_history() {
+        let argument = "x".repeat(120);
+        let line = serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "shell",
+                "arguments": argument
+            }
+        })
+        .to_string();
+        let observation = parse_line(&line).unwrap();
+        assert!(observation.activity.summary.contains(&argument));
     }
 
     #[test]

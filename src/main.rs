@@ -185,6 +185,7 @@ fn launch(native: bool) -> Result<()> {
                         cwd: stored.cwd.clone(),
                     },
                     stored.chat_id,
+                    !stored.was_agent,
                 ),
                 &mut app,
                 &mut runtime,
@@ -195,6 +196,8 @@ fn launch(native: bool) -> Result<()> {
                 if let Some(session) = app.sessions.last_mut() {
                     session.custom_title = stored.custom_title.clone();
                     session.note = stored.note.clone();
+                    session.was_agent = stored.was_agent;
+                    session.resume_command = stored.resume_command.clone();
                 }
             } else {
                 retained.push(stored.clone());
@@ -278,13 +281,19 @@ impl Frontend {
         match self {
             Self::Console(terminal) => {
                 terminal.draw(|frame| ui::draw(frame, app, runtime))?;
-                if app.ime_anchor_hidden.get() {
-                    if let Some((x, y)) = app.ime_anchor.get() {
-                        let mut out = io::stdout().lock();
-                        let _ = crossterm::queue!(out, crossterm::cursor::MoveTo(x, y));
-                        let _ = out.flush();
-                    }
-                }
+                // Crossterm has no native IME window API. Keep the hidden
+                // console caret at the current terminal anchor, and move it
+                // to the status corner whenever focus leaves text input so a
+                // stale composition cannot reappear over the session list.
+                let size = terminal.size()?;
+                let position = app
+                    .frame_cursor
+                    .get()
+                    .or_else(|| app.ime_anchor.get())
+                    .unwrap_or((size.width.saturating_sub(1), size.height.saturating_sub(1)));
+                let mut out = io::stdout().lock();
+                let _ = crossterm::queue!(out, crossterm::cursor::MoveTo(position.0, position.1));
+                let _ = out.flush();
             }
             Self::Window(window) => window.draw(app, runtime)?,
         }
@@ -369,10 +378,14 @@ fn run(
                     wheel_pending = 0;
                 }
                 if let Some(&(queued_id, queued_alternate, amount)) = wheel_queue.first() {
+                    // One physical notch must produce one visual step.  The old
+                    // 4ms normal-screen drain let a Windows trackpad burst empty
+                    // the queue almost instantly; keep the same pacing for every
+                    // Agent and shell and only change the action (scroll vs PageUp).
                     let interval = if queued_alternate {
-                        Duration::from_millis(30)
+                        Duration::from_millis(90)
                     } else {
-                        Duration::from_millis(4)
+                        Duration::from_millis(24)
                     };
                     let now = Instant::now();
                     let due = last_wheel_scroll
@@ -492,6 +505,20 @@ fn run(
                     dirty = true;
                     apply_paste_to_app(text, app, runtime, terminal_area, watch_commands)?;
                 }
+                Event::Mouse(mouse) if app.show_stats => {
+                    let max = app.stats_max_scroll.get();
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => {
+                            app.stats_scroll = app.stats_scroll.saturating_sub(3).min(max);
+                            dirty = true;
+                        }
+                        MouseEventKind::ScrollDown => {
+                            app.stats_scroll = (app.stats_scroll + 3).min(max);
+                            dirty = true;
+                        }
+                        _ => {}
+                    }
+                }
                 Event::Mouse(mouse)
                     if app.config.mouse_mode == MouseMode::Perch
                         && app.focus != Focus::NewSession
@@ -502,17 +529,37 @@ fn run(
                     if mouse_over(mouse.column, mouse.row, workspace_area) {
                         match mouse.kind {
                             MouseEventKind::ScrollUp => {
-                                app.scroll_workspace(-3);
+                                if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                    app.scroll_workspace_horizontal(-3);
+                                } else {
+                                    app.scroll_workspace(-3);
+                                }
                                 dirty = true;
                             }
                             MouseEventKind::ScrollDown => {
-                                app.scroll_workspace(3);
+                                if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                    app.scroll_workspace_horizontal(3);
+                                } else {
+                                    app.scroll_workspace(3);
+                                }
                                 dirty = true;
                             }
                             MouseEventKind::Down(MouseButton::Left) => {
                                 if let Some(Some(index)) =
                                     app.workspace_target_at_position(mouse.row, mouse.column)
                                 {
+                                    app.begin_workspace_drag(index);
+                                    dirty = true;
+                                }
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                if app.workspace_drag.is_some() {
+                                    app.mark_workspace_dragged();
+                                    dirty = true;
+                                }
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                if let Some(index) = app.cancel_workspace_drag() {
                                     match app.click_workspace_item(index) {
                                         Ok(Some(path)) => match open_with_system(&path) {
                                             Ok(()) => app.set_status(format!(
@@ -532,6 +579,48 @@ fn run(
                             }
                             _ => {}
                         }
+                    } else if app.workspace_drag.is_some()
+                        && matches!(
+                            mouse.kind,
+                            MouseEventKind::Drag(MouseButton::Left)
+                                | MouseEventKind::Up(MouseButton::Left)
+                        )
+                    {
+                        if matches!(mouse.kind, MouseEventKind::Drag(MouseButton::Left)) {
+                            app.mark_workspace_dragged();
+                            dirty = true;
+                        } else if mouse_over(mouse.column, mouse.row, terminal_area) {
+                            app.mark_workspace_dragged();
+                            if let Some(path) = app.take_workspace_drop() {
+                                app.focus = Focus::Terminal;
+                                let text = format!("{} ", quote_path(&path));
+                                apply_paste_to_app(
+                                    text,
+                                    app,
+                                    runtime,
+                                    terminal_area,
+                                    watch_commands,
+                                )?;
+                                app.set_status(format!("已将路径拖入终端: {}", path.display()));
+                            }
+                            dirty = true;
+                        } else if let Some(index) = app.cancel_workspace_drag() {
+                            match app.click_workspace_item(index) {
+                                Ok(Some(path)) => match open_with_system(&path) {
+                                    Ok(()) => app.set_status(format!(
+                                        "已使用系统默认程序打开: {}",
+                                        path.display()
+                                    )),
+                                    Err(err) => app.set_status(format!(
+                                        "打开文件失败: {} ({err})",
+                                        path.display()
+                                    )),
+                                },
+                                Ok(None) => {}
+                                Err(message) => app.set_status(message),
+                            }
+                            dirty = true;
+                        }
                     } else if mouse_over(mouse.column, mouse.row, terminal_area) {
                         let col = mouse.column.saturating_sub(terminal_area.x);
                         let row = mouse.row.saturating_sub(terminal_area.y);
@@ -550,13 +639,16 @@ fn run(
                                 };
                                 let now = Instant::now();
                                 let new_notch = last_wheel_event.is_none_or(|last| {
-                                    now.saturating_duration_since(last) >= Duration::from_millis(12)
+                                    now.saturating_duration_since(last) >= Duration::from_millis(20)
                                 });
                                 if new_notch {
                                     last_wheel_event = Some(now);
                                     if let Some(id) = app.selected_id() {
                                         let alternate = runtime.is_alternate_screen(id);
-                                        if wheel_queue.len() < 10 {
+                                        if wheel_queue.len() < 4
+                                            && wheel_queue.last().copied()
+                                                != Some((id, alternate, direction))
+                                        {
                                             wheel_queue.push((id, alternate, direction));
                                             wheel_pending += 1;
                                         }
@@ -614,6 +706,20 @@ fn run(
                                 }
                             }
                         }
+                    } else if ui::list_contains(area, mouse.column, mouse.row)
+                        && matches!(
+                            mouse.kind,
+                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                        )
+                        && mouse.modifiers.contains(KeyModifiers::SHIFT)
+                    {
+                        let direction = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
+                            -3
+                        } else {
+                            3
+                        };
+                        app.scroll_list_horizontal(direction);
+                        dirty = true;
                     } else if ui::list_contains(area, mouse.column, mouse.row)
                         && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
                     {
@@ -690,6 +796,22 @@ fn run(
                         cwd.display()
                     ));
                     app.apply_agent_cwd(id, cwd);
+                    dirty = true;
+                }
+                WatchEvent::ResumeCommand { id, command } => {
+                    app.apply_resume_command(id, command);
+                    dirty = true;
+                }
+                WatchEvent::Connection {
+                    id,
+                    kind,
+                    pid,
+                    evidence,
+                } => {
+                    diagnostics::log(format!(
+                        "connection detected: session={id} kind={kind:?} pid={pid:?} evidence={evidence}"
+                    ));
+                    app.apply_connection(id, kind);
                     dirty = true;
                 }
                 WatchEvent::AgentExited { id } => {
@@ -933,21 +1055,12 @@ fn execute_action(
 ) -> Result<()> {
     match action {
         Action::Spawn(spec) => {
-            spawn_action(
-                spec,
-                false,
-                None,
-                app,
-                runtime,
-                terminal_area,
-                watch_commands,
-            )?;
+            spawn_action(spec, None, app, runtime, terminal_area, watch_commands)?;
         }
-        Action::SpawnRestored(spec, archive_id) => {
+        Action::SpawnRestored(spec, archive_id, replay_chat) => {
             spawn_action(
                 spec,
-                true,
-                archive_id,
+                Some((archive_id, replay_chat)),
                 app,
                 runtime,
                 terminal_area,
@@ -956,9 +1069,19 @@ fn execute_action(
         }
         Action::Key(key) => {
             if let Some(id) = app.selected_id() {
-                if let Err(err) = runtime.write_key(id, key) {
+                let agent_shift_enter = key.code == KeyCode::Enter
+                    && key.modifiers.contains(KeyModifiers::SHIFT)
+                    && app.selected_session().is_some_and(app::session_is_agent);
+                let result = if agent_shift_enter {
+                    runtime.write_shift_enter(id)
+                } else {
+                    runtime.write_key(id, key)
+                };
+                if let Err(err) = result {
                     diagnostics::log(format!("write key error: {err:#}"));
                     app.set_status(format!("写入失败: {err}"));
+                } else {
+                    app.record_key_input(id, key);
                 }
             }
         }
@@ -968,8 +1091,11 @@ fn execute_action(
                 if let Err(err) = runtime.write_paste(id, &text) {
                     diagnostics::log(format!("paste error: {err:#}"));
                     app.set_status(format!("粘贴失败: {err}"));
-                } else if !bracketed && text.contains(['\n', '\r']) {
-                    app.note_submitted(id);
+                } else {
+                    if !bracketed && text.contains(['\n', '\r']) {
+                        app.note_submitted(id);
+                    }
+                    app.record_paste_input(id, &text, !bracketed);
                 }
             }
         }
@@ -1104,7 +1230,15 @@ fn is_copy_shortcut(key: KeyEvent) -> bool {
 
 fn quote_path(path: &Path) -> String {
     let text = path.to_string_lossy();
-    if text.contains(' ') {
+    if text.is_empty()
+        || text.chars().any(|character| {
+            character.is_whitespace()
+                || matches!(
+                    character,
+                    '&' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | ';' | '!'
+                )
+        })
+    {
         format!("\"{text}\"")
     } else {
         text.into_owned()
@@ -1113,8 +1247,7 @@ fn quote_path(path: &Path) -> String {
 
 fn spawn_action(
     spec: SessionSpec,
-    restored: bool,
-    archive_id: Option<u32>,
+    restore: Option<(Option<u32>, bool)>,
     app: &mut App,
     runtime: &mut Runtime,
     terminal_area: Rect,
@@ -1130,10 +1263,11 @@ fn spawn_action(
     } else {
         30
     };
-    let spawned = if restored {
-        runtime.spawn_restored(spec, cols, rows, archive_id)
-    } else {
-        runtime.spawn(spec, cols, rows)
+    let spawned = match restore {
+        Some((archive_id, replay_chat)) => {
+            runtime.spawn_restored(spec, cols, rows, archive_id, replay_chat)
+        }
+        None => runtime.spawn(spec, cols, rows),
     };
     match spawned {
         Ok(session) => {
@@ -1250,6 +1384,7 @@ fn paste_clipboard(id: u32, runtime: &mut Runtime, app: &mut App, image_first: b
             if !bracketed && payload.contains(['\n', '\r']) {
                 app.note_submitted(id);
             }
+            app.record_paste_input(id, &payload, !bracketed);
             app.set_status(label);
         }
     } else {
@@ -1317,6 +1452,18 @@ mod tests {
         assert!(mouse_over(127, 20, area));
         assert!(!mouse_over(47, 1, area));
         assert!(!mouse_over(48, 21, area));
+    }
+
+    #[test]
+    fn quote_path_protects_shell_metacharacters() {
+        assert_eq!(
+            quote_path(Path::new(r"D:\work\plain.txt")),
+            r"D:\work\plain.txt"
+        );
+        assert_eq!(
+            quote_path(Path::new(r"D:\work\a&b\file.txt")),
+            r#""D:\work\a&b\file.txt""#
+        );
     }
 
     #[test]

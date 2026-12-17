@@ -13,6 +13,13 @@ pub struct StoredSession {
     pub note: Option<String>,
     #[serde(default)]
     pub chat_id: Option<u32>,
+    /// Agent was active or had been attached when this shell was last saved.
+    /// Automatic restore uses this to avoid replaying a stale Agent screen into
+    /// a fresh shell.  The explicit recent-directory action may still resume it.
+    #[serde(default)]
+    pub was_agent: bool,
+    #[serde(default)]
+    pub resume_command: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

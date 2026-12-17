@@ -38,6 +38,32 @@ pub enum AgentKind {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConnectionKind {
+    #[default]
+    Local,
+    Ssh,
+    Wsl,
+    Docker,
+    Remote,
+}
+
+impl ConnectionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "本地",
+            Self::Ssh => "SSH",
+            Self::Wsl => "WSL",
+            Self::Docker => "Docker",
+            Self::Remote => "远程",
+        }
+    }
+
+    pub fn is_remote(self) -> bool {
+        !matches!(self, Self::Local)
+    }
+}
+
 impl AgentKind {
     pub fn label(&self) -> &str {
         match self {
@@ -112,6 +138,9 @@ pub struct Session {
     pub state: SessionState,
     pub agent: AgentKind,
     pub agent_active: bool,
+    pub was_agent: bool,
+    pub resume_command: Option<String>,
+    pub connection: ConnectionKind,
     pub pid: Option<u32>,
     pub agent_pid: Option<u32>,
     pub agent_cwd: Option<PathBuf>,
@@ -149,6 +178,9 @@ impl Session {
             state: SessionState::Idle,
             agent: AgentKind::Unknown,
             agent_active: false,
+            was_agent: false,
+            resume_command: None,
+            connection: ConnectionKind::Local,
             pid,
             agent_pid: None,
             agent_cwd: None,
