@@ -42,7 +42,7 @@ Perch 是用 Rust 编写的终端宿主，支持独立 Win32 窗口和经典终�
 - 单实例：从不同目录右键“在 Perch 中打开”时复用现有窗口，并新增对应 cwd 的会话
 - 软件图标：`perch.exe`、安装器、开始菜单/桌面快捷方式和右键菜单共用同一套图标
 - 等待输入提醒：Agent 从运行转为等待输入时，会话列表显示黄色 `●` 标记，宿主窗口闪烁（无提示音）；选中终端查看后自动清除
-- 会话恢复与最近目录：退出时保存当前会话列表与最近 10 个 cwd，下次启动自动恢复；启动时若 `sessions.json` 被占用，读取失败不会用空/新列表覆盖旧记录（解锁后读取并合并，持续占用时独立写入 `sessions.json.new`，下次启动合并）；新建会话可按 `↑/↓` 切换最近目录，列表按 `o` 一键打开最近目录；如果该目录最近运行过 Codex/Claude，会直接执行对应的 resume 命令进入子会话，自动恢复的 Agent 终端不会回放旧 Agent 画面到新 Shell
+- 会话恢复与最近目录：退出时保存会话及最近 10 个 cwd。重新打开 Perch 时，关闭前仍活跃的 Codex、Claude Code、Kimi Code、Qoder（含国内版）和 MiniMax Code 会按各自保存的会话 ID 自动进入原对话。列表按 `o` 仍可打开最近目录并续接已保存的子会话。存储文件被占用时，Perch 会保留旧记录并通过 `sessions.json.new` 保存待合并记录。
 - 项目分组：左侧列表按 cwd 分组显示项目标题，`c` 折叠/展开当前会话所属项目
 - 会话重命名与备注：列表按 `r` 重命名、按 `m` 添加备注，随会话一起持久化
 - 终端搜索与整段复制：`Ctrl+F` 搜索回滚缓冲并高亮跳转，`Ctrl+Shift+A` 复制当前会话整段输出
@@ -156,7 +156,7 @@ Shell、OpenConsole 和 Agent 的资源另计。后台持续输出时，Perch �
 - 会话列表与最近 10 个 cwd 保存在 `%LOCALAPPDATA%\Perch\sessions.json`（含 shell、command、实际 cwd、重命名、备注、稳定 `chat_id` 归档映射）
 - 完整终端会话归档保存在 `<安装目录>\chat\Session_<archive_id>\session<N>\output.log`（默认 `%LOCALAPPDATA%\Programs\Perch\chat\...`），按 Agent 启动/子会话切换分段
 - 历史统计保存在 `%LOCALAPPDATA%\Perch\stats.json`，配置在 `%APPDATA%\Perch\config.toml`，日志在 `%LOCALAPPDATA%\Perch\perch.log`
-- 启动时若 `restore_sessions = true`（默认），会重新打开上次未退出的会话（恢复 cwd/命令/名称/备注并把本地 chat 归档回放到滚动缓冲；不恢复 Agent 进程本身）；曾运行 Agent 的会话会启动干净 Shell，列表按 `o` 可对已保存的 Codex/Claude 子会话直接执行 resume
+- 启动时若 `restore_sessions = true`（默认），Perch 将恢复上次的各终端及 cwd/名称/备注。活跃 Agent 通过各自 CLI 按已保存的 ID 续接，旧 Agent 屏幕归档保留在磁盘。关闭 Perch 前已退出 Agent 的终端会继续打开 Shell。
 - 新建会话（`n`/`F2`）中命令可以留空直接打开交互 shell，按 `↑/↓` 在最近目录间切换
 - 列表按 `o` 直接使用最近一次 cwd 一键打开会话；`--cwd` 打开的新目录也会进入最近目录
 - 退出/删除/清理/重命名/`cd` 后会刷新会话存储；异常退出时保留上一次刷新结果
@@ -425,7 +425,7 @@ v1.3.6 通过格式检查、Clippy 和 274 项主程序测试、1 项 `perch-ope
 - 仅 Windows 11 x64
 - Windows 11 的经典右键菜单项位于“显示更多选项”子菜单中
 - “等待输入提醒”使用宿主窗口闪烁 + 列表黄色 `●` 标记，不播放系统提示音，也不是独立托盘图标（经典入口与独立窗口均支持窗口闪烁）
-- 会话恢复会重新启动 shell/命令，恢复 cwd/命令/重命名/备注；普通 Shell 会回放本地 chat 归档，曾运行 Agent 的会话会以干净 Shell 启动，避免旧 Agent 画面残留。列表按 `o` 可对已保存的 Codex/Claude 子会话直接执行 resume；临时不可用的 cwd 会话会保留在记录中等待下次恢复
+- 精确续接依赖已记录的会话 ID。旧版未记录 ID 或仅支持进程识别的 Agent，可使用已知启动入口重新打开 CLI。临时不可用的 cwd 会话保留到下次恢复。
 - 运行中 Agent 正在执行的会话在重启后会变成新的 shell/命令实例
 - 终端搜索高亮按字符列定位，宽字符（中文）行内高亮可能偏移 1 列左右；搜索基于打开时的回滚快照，之后新输出的内容需重新打开搜索
 - 主题只改变 Perch UI 配色；经典入口的终端字体可在宿主终端设置

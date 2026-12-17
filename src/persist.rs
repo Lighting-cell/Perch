@@ -20,6 +20,25 @@ pub struct StoredSession {
     pub was_agent: bool,
     #[serde(default)]
     pub resume_command: Option<String>,
+    /// Absent in older snapshots, which did not distinguish active and exited Agents.
+    #[serde(default)]
+    pub agent_active: Option<bool>,
+    #[serde(default)]
+    pub agent_launcher: Option<String>,
+}
+
+impl StoredSession {
+    pub fn startup_command(&self) -> &str {
+        if self.agent_active.unwrap_or(self.was_agent) {
+            self.resume_command
+                .as_deref()
+                .filter(|command| crate::agents::watcher::exact_resume_command(command))
+                .or(self.agent_launcher.as_deref())
+                .unwrap_or(&self.command)
+        } else {
+            &self.command
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

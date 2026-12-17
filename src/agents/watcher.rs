@@ -22,6 +22,7 @@ pub enum WatchCommand {
         shell_pid: u32,
         started_at: SystemTime,
         cwd: std::path::PathBuf,
+        expected_resume: Option<String>,
     },
     Untrack(SessionId),
     Reattach(SessionId),
@@ -89,6 +90,7 @@ struct WatchState {
     agent: Option<super::detect::AgentMatch>,
     connection: Option<ConnectionMatch>,
     probe: Option<ProbeKind>,
+    expected_resume: Option<String>,
     transcript: Option<TranscriptWatch>,
     attached_birth_cutoff: Option<SystemTime>,
     allow_new_birth: bool,
@@ -167,6 +169,7 @@ fn run(
                 shell_pid,
                 started_at,
                 cwd,
+                expected_resume,
             }) => {
                 states.insert(
                     id,
@@ -179,6 +182,7 @@ fn run(
                         agent: None,
                         connection: None,
                         probe: None,
+                        expected_resume,
                         transcript: None,
                         attached_birth_cutoff: None,
                         allow_new_birth: false,
@@ -208,6 +212,7 @@ fn run(
                         state.reattach_from = Some(path);
                     }
                     state.transcript = None;
+                    state.expected_resume = None;
                     state.allow_new_birth = true;
                     state.attach_failure_logged = false;
                     state.last_metrics = None;
@@ -376,6 +381,7 @@ fn poll_processes(
         state.agent = None;
         state.agent_cwd = None;
         state.probe = None;
+        state.expected_resume = None;
         state.transcript = None;
         state.attached_birth_cutoff = None;
         state.allow_new_birth = false;
@@ -430,7 +436,14 @@ fn poll_transcripts(
             state.last_attach = Instant::now();
             let since = state.probe_since();
             let cwd = state.probe_cwd().to_path_buf();
-            let candidates = probe_candidates(kind, since, &cwd);
+            let candidates = if let Some(expected) = &state.expected_resume {
+                probe_candidates(kind, SystemTime::UNIX_EPOCH, &cwd)
+                    .into_iter()
+                    .filter(|path| resume_command(kind, path).as_ref() == Some(expected))
+                    .collect()
+            } else {
+                probe_candidates(kind, since, &cwd)
+            };
             let Some(path) = select_candidate(&candidates, *id, state, owners) else {
                 if !state.attach_failure_logged {
                     state.attach_failure_logged = true;
@@ -479,6 +492,7 @@ fn poll_transcripts(
                     let _ = events.send(WatchEvent::ResumeCommand { id: *id, command });
                 }
                 state.transcript = Some(watch);
+                state.expected_resume = None;
             } else if !state.attach_failure_logged {
                 state.attach_failure_logged = true;
                 diagnostics::log(format!(
@@ -532,21 +546,49 @@ fn probe_candidates(kind: ProbeKind, since: SystemTime, cwd: &Path) -> Vec<PathB
 }
 
 fn resume_command(kind: ProbeKind, path: &Path) -> Option<String> {
-    match kind {
-        // Codex stores a timestamped rollout filename, while `codex resume`
-        // expects the UUID from session_meta. Fall back to the filename for
-        // older fixtures that do not contain metadata.
-        ProbeKind::Codex => codex_resume_id(path).map(|id| format!("codex resume {id}")),
-        // Claude Code uses the JSONL file stem as its session id.
-        ProbeKind::Claude => path
-            .file_stem()
-            .map(|id| id.to_string_lossy())
-            .filter(|id| !id.is_empty())
-            .map(|id| format!("claude --resume {id}")),
-        // The other adapters do not have a stable, documented CLI resume
-        // contract; leave them as a clean shell rather than guessing.
-        ProbeKind::Kimi | ProbeKind::Qoder | ProbeKind::MiniMaxCode => None,
-    }
+    let (prefix, id) = match kind {
+        ProbeKind::Codex => ("codex resume", codex_resume_id(path)?),
+        ProbeKind::Claude => ("claude --resume", path.file_stem()?.to_str()?.to_owned()),
+        ProbeKind::Kimi => (
+            "kimi --session",
+            path.ancestors().nth(3)?.file_name()?.to_str()?.to_owned(),
+        ),
+        ProbeKind::Qoder => (
+            if qoder::is_cn_path(path) {
+                "qoderclicn --resume"
+            } else {
+                "qodercli --resume"
+            },
+            path.file_stem()?.to_str()?.to_owned(),
+        ),
+        ProbeKind::MiniMaxCode => (
+            "mcode --session",
+            path.parent()?.file_name()?.to_str()?.to_owned(),
+        ),
+    };
+    valid_resume_id(&id).then(|| format!("{prefix} {id}"))
+}
+
+fn valid_resume_id(id: &str) -> bool {
+    id.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+pub(crate) fn exact_resume_command(command: &str) -> bool {
+    let Some((prefix, id)) = command.rsplit_once(' ') else {
+        return false;
+    };
+    matches!(
+        prefix,
+        "codex resume"
+            | "claude --resume"
+            | "kimi --session"
+            | "qodercli --resume"
+            | "qoderclicn --resume"
+            | "mcode --session"
+    ) && valid_resume_id(id)
 }
 
 fn codex_resume_id(path: &Path) -> Option<String> {
@@ -832,6 +874,7 @@ mod tests {
             agent: None,
             connection: None,
             probe: None,
+            expected_resume: None,
             transcript: transcript.map(|path| TranscriptWatch {
                 path,
                 offset: 0,
@@ -903,6 +946,45 @@ mod tests {
             resume_command(ProbeKind::Codex, &path).as_deref(),
             Some("codex resume 01a2833b-317a-7453-bc7e-3de31930764d")
         );
+    }
+
+    #[test]
+    fn restore_uses_each_adapters_native_session_identifier() {
+        for (kind, path, expected) in [
+            (
+                ProbeKind::Claude,
+                ".claude/projects/work/chat-1.jsonl",
+                "claude --resume chat-1",
+            ),
+            (
+                ProbeKind::Kimi,
+                ".kimi-code/sessions/work/chat-2/agents/main/wire.jsonl",
+                "kimi --session chat-2",
+            ),
+            (
+                ProbeKind::Qoder,
+                ".qoder/projects/work/chat-3.jsonl",
+                "qodercli --resume chat-3",
+            ),
+            (
+                ProbeKind::Qoder,
+                ".qoder-cn/projects/work/chat-4.jsonl",
+                "qoderclicn --resume chat-4",
+            ),
+            (
+                ProbeKind::MiniMaxCode,
+                ".minimax/v2/sessions/2026/12/17/chat-5/messages.jsonl",
+                "mcode --session chat-5",
+            ),
+        ] {
+            assert_eq!(
+                resume_command(kind, Path::new(path)).as_deref(),
+                Some(expected)
+            );
+            assert!(exact_resume_command(expected));
+        }
+        assert!(!exact_resume_command("qodercli --resume"));
+        assert!(!exact_resume_command("mcode --session a&b"));
     }
 
     #[test]
@@ -1113,6 +1195,8 @@ mod tests {
                 chat_id: Some(42),
                 was_agent: false,
                 resume_command: None,
+                agent_active: None,
+                agent_launcher: None,
             }],
             recent_cwds: vec![PathBuf::from("D:/old-project")],
         })
@@ -1167,6 +1251,8 @@ mod tests {
                 chat_id: Some(10),
                 was_agent: false,
                 resume_command: None,
+                agent_active: None,
+                agent_launcher: None,
             }],
             recent_cwds: vec![],
         };
@@ -1812,6 +1898,8 @@ mod tests {
             chat_id: id,
             was_agent: false,
             resume_command: None,
+            agent_active: None,
+            agent_launcher: None,
         }
     }
 

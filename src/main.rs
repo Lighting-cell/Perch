@@ -181,7 +181,7 @@ fn launch(native: bool) -> Result<()> {
                 Action::SpawnRestored(
                     SessionSpec {
                         shell: stored.shell,
-                        command: stored.command.clone(),
+                        command: stored.startup_command().to_owned(),
                         cwd: stored.cwd.clone(),
                     },
                     stored.chat_id,
@@ -198,6 +198,8 @@ fn launch(native: bool) -> Result<()> {
                     session.note = stored.note.clone();
                     session.was_agent = stored.was_agent;
                     session.resume_command = stored.resume_command.clone();
+                    session.restoring_agent = stored.agent_active.unwrap_or(stored.was_agent)
+                        && !stored.startup_command().is_empty();
                 }
             } else {
                 retained.push(stored.clone());
@@ -1276,6 +1278,8 @@ fn spawn_action(
                 shell_pid,
                 started_at: session.started_wall,
                 cwd: session.spec.cwd.clone(),
+                expected_resume: agents::watcher::exact_resume_command(&session.spec.command)
+                    .then(|| session.spec.command.clone()),
             });
             app.on_spawned(session);
             if let Some(command) = track {

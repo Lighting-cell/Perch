@@ -37,7 +37,7 @@ pub fn attach_path(path: &Path) -> Option<ProbeAttach> {
     Some(attached)
 }
 
-fn is_cn_path(path: &Path) -> bool {
+pub(crate) fn is_cn_path(path: &Path) -> bool {
     path.components()
         .any(|component| component.as_os_str() == ".qoder-cn")
 }

@@ -1477,6 +1477,10 @@ impl App {
             }
             changed_agent =
                 session.agent != agent || !session.agent_active || session.agent_pid != Some(pid);
+            if changed_agent && !session.restoring_agent {
+                session.resume_command = None;
+            }
+            session.restoring_agent = false;
             session.metrics = AgentMetrics::default();
             session.quota = None;
             session.activity = crate::session::Activity::default();
@@ -1984,17 +1988,23 @@ impl App {
 }
 
 fn session_to_stored(session: &Session) -> StoredSession {
+    let agent_active = session_is_agent(session);
+    let known_agent_command = command_starts_agent(&session.spec.command);
     StoredSession {
         shell: session.spec.shell,
-        command: session.spec.command.clone(),
+        command: if session.agent.is_known() && !agent_active && known_agent_command {
+            String::new()
+        } else {
+            session.spec.command.clone()
+        },
         cwd: session.effective_cwd().to_path_buf(),
         custom_title: session.custom_title.clone(),
         note: session.note.clone(),
         chat_id: session.chat_id,
-        was_agent: session.was_agent
-            || session.agent.is_known()
-            || command_starts_agent(&session.spec.command),
+        was_agent: session.was_agent || session.agent.is_known() || known_agent_command,
         resume_command: session.resume_command.clone(),
+        agent_active: Some(agent_active),
+        agent_launcher: session.agent.launcher().map(str::to_owned),
     }
 }
 
@@ -2011,7 +2021,24 @@ fn command_starts_agent(command: &str) -> bool {
         .to_ascii_lowercase();
     matches!(
         name.as_str(),
-        "codex" | "claude" | "qoder" | "kimi" | "mcode" | "mcode-tools" | "minimax-code"
+        "codex"
+            | "claude"
+            | "qoder"
+            | "qodercli"
+            | "qoderclicn"
+            | "kimi"
+            | "mcode"
+            | "mcode-tools"
+            | "minimax-code"
+            | "gemini"
+            | "qwen"
+            | "opencode"
+            | "aider"
+            | "cursor-agent"
+            | "goose"
+            | "amp"
+            | "cline"
+            | "crush"
     )
 }
 
@@ -2049,6 +2076,7 @@ fn connection_kind_from_command(command: &str) -> Option<ConnectionKind> {
 
 pub(crate) fn session_is_agent(session: &Session) -> bool {
     session.agent_active
+        || session.restoring_agent
         || (matches!(session.agent, AgentKind::Unknown)
             && command_starts_agent(&session.spec.command))
 }
@@ -2580,6 +2608,8 @@ mod tests {
             chat_id: Some(7),
             was_agent: true,
             resume_command: Some("codex resume 01a2833b-317a-7453-bc7e-3de31930764d".into()),
+            agent_active: None,
+            agent_launcher: None,
         }]);
         let actions = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
         assert!(matches!(
@@ -2680,6 +2710,37 @@ mod tests {
         app.sessions[0].spec.command = "codex --yolo".into();
         let snapshot = app.store_snapshot();
         assert!(snapshot.sessions[0].was_agent);
+    }
+
+    #[test]
+    fn startup_resumes_each_active_terminal_by_its_saved_id() {
+        let mut app = app_with_sessions(2);
+        app.sessions[0].spec.command.clear();
+        app.sessions[1].spec.command.clear();
+        app.apply_agent(1, AgentKind::KimiCode, 100, None);
+        app.apply_agent(2, AgentKind::Qoder, 200, None);
+        app.apply_resume_command(1, "kimi --session kimi-id".into());
+        app.apply_resume_command(2, "qoderclicn --resume qoder-id".into());
+
+        let snapshot = app.store_snapshot();
+        let saved = serde_json::to_string(&snapshot).unwrap();
+        let restored: SessionStore = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            restored.sessions[0].startup_command(),
+            "kimi --session kimi-id"
+        );
+        assert_eq!(
+            restored.sessions[1].startup_command(),
+            "qoderclicn --resume qoder-id"
+        );
+
+        app.apply_agent_exited(2);
+        let snapshot = app.store_snapshot();
+        assert_eq!(snapshot.sessions[1].startup_command(), "");
+        assert_eq!(
+            snapshot.sessions[1].resume_command.as_deref(),
+            Some("qoderclicn --resume qoder-id")
+        );
     }
 
     #[test]
@@ -2907,6 +2968,8 @@ mod tests {
             chat_id: Some(9),
             was_agent: false,
             resume_command: None,
+            agent_active: None,
+            agent_launcher: None,
         }]);
         let snapshot = a.store_snapshot();
         assert_eq!(snapshot.sessions.len(), 2);

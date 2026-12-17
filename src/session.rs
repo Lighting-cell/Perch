@@ -65,6 +65,29 @@ impl ConnectionKind {
 }
 
 impl AgentKind {
+    pub fn launcher(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude",
+            Self::KimiCode => "kimi",
+            Self::Qoder => "qodercli",
+            Self::Other { label } => match label.as_str() {
+                "MiniMax Code" => "mcode",
+                "Gemini" => "gemini",
+                "Qwen" => "qwen",
+                "OpenCode" => "opencode",
+                "Aider" => "aider",
+                "Cursor" => "cursor-agent",
+                "Goose" => "goose",
+                "Amp" => "amp",
+                "Cline" => "cline",
+                "Crush" => "crush",
+                _ => return None,
+            },
+            Self::Unknown => return None,
+        })
+    }
+
     pub fn label(&self) -> &str {
         match self {
             Self::ClaudeCode => "Claude Code",
@@ -140,6 +163,7 @@ pub struct Session {
     pub agent_active: bool,
     pub was_agent: bool,
     pub resume_command: Option<String>,
+    pub restoring_agent: bool,
     pub connection: ConnectionKind,
     pub pid: Option<u32>,
     pub agent_pid: Option<u32>,
@@ -180,6 +204,7 @@ impl Session {
             agent_active: false,
             was_agent: false,
             resume_command: None,
+            restoring_agent: false,
             connection: ConnectionKind::Local,
             pid,
             agent_pid: None,
