@@ -4,7 +4,7 @@
 
 Perch 是用 Rust 编写的终端宿主，支持独立 Win32 窗口和经典终端界面。它通过 Windows ConPTY 承载真实的 cmd 或 PowerShell 进程，并由 Perch 自己解析 VT/ANSI、维护屏幕网格和绘制界面；它不使用 Windows Terminal 作为渲染宿主。Perch 还通过进程树和会话文件显示 Claude Code、Codex、Qoder、Kimi 和 MiniMax Code 的状态。
 
-> 当前版本 v1.3.6（Windows 11 x64）
+> 当前版本 v1.3.7（Windows 11 x64）
 > 终端交互键盘优先；支持 Perch 自定义鼠标模式（拖动选择/复制、右键粘贴、滚轮回滚）与 Windows 原生鼠标模式。
 
 ## 特性
@@ -58,7 +58,7 @@ Perch 是用 Rust 编写的终端宿主，支持独立 Win32 窗口和经典终�
 从 GitHub Releases 下载：
 
 ```text
-Perch-Setup-1.3.6-x64.exe
+Perch-Setup-1.3.7-x64.exe
 ```
 
 双击安装即可。安装器为 per-user，不要求管理员权限，默认安装到：
@@ -70,7 +70,7 @@ Perch-Setup-1.3.6-x64.exe
 静默安装：
 
 ```powershell
-Perch-Setup-1.3.6-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+Perch-Setup-1.3.7-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
 卸载：Windows 设置 → 应用 → Perch，或运行安装目录下的 `unins000.exe`。
@@ -475,7 +475,7 @@ v1.3.6 通过格式检查、Clippy 和 274 项主程序测试、1 项 `perch-ope
 
 ```powershell
 $env:PERCH_CERT_THUMBPRINT = "证书 SHA1 指纹"
-powershell -NoProfile -File scripts\sign-release.ps1 -Path target\dist\Perch-Setup-1.3.6-x64.exe
+powershell -NoProfile -File scripts\sign-release.ps1 -Path target\dist\Perch-Setup-1.3.7-x64.exe
 ```
 
 需要 Windows SDK 的 `signtool.exe`。没有证书和 signtool 时无法完成真实代码签名。
@@ -487,7 +487,7 @@ powershell -NoProfile -File scripts\sign-release.ps1 -Path target\dist\Perch-Set
 ```powershell
 cargo test --workspace --locked
 cargo build --release --locked
-cargo xtask dist --version 1.3.6
+cargo xtask dist --version 1.3.7
 ```
 
 产物：
@@ -495,8 +495,8 @@ cargo xtask dist --version 1.3.6
 ```text
 target\release\perch.exe
 target\release\perch-window.exe
-target\dist\Perch-Setup-1.3.6-x64.exe
-target\dist\Perch-Setup-1.3.6-x64.exe.sha256
+target\dist\Perch-Setup-1.3.7-x64.exe
+target\dist\Perch-Setup-1.3.7-x64.exe.sha256
 ```
 
 GitHub Actions：
