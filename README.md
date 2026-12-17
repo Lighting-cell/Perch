@@ -156,7 +156,7 @@ Shell、OpenConsole 和 Agent 的资源另计。后台持续输出时，Perch �
 - 会话列表与最近 10 个 cwd 保存在 `%LOCALAPPDATA%\Perch\sessions.json`（含 shell、command、实际 cwd、重命名、备注、稳定 `chat_id` 归档映射）
 - 完整终端会话归档保存在 `<安装目录>\chat\Session_<archive_id>\session<N>\output.log`（默认 `%LOCALAPPDATA%\Programs\Perch\chat\...`），按 Agent 启动/子会话切换分段
 - 历史统计保存在 `%LOCALAPPDATA%\Perch\stats.json`，配置在 `%APPDATA%\Perch\config.toml`，日志在 `%LOCALAPPDATA%\Perch\perch.log`
-- 启动时若 `restore_sessions = true`（默认），会重新打开上次未退出的会话（恢复 cwd/命令/名称/备注并把本地 chat 归档回放到滚动缓冲；不恢复 Agent 进程本身）
+- 启动时若 `restore_sessions = true`（默认），会重新打开上次未退出的会话（恢复 cwd/命令/名称/备注并把本地 chat 归档回放到滚动缓冲；不恢复 Agent 进程本身）；曾运行 Agent 的会话会启动干净 Shell，列表按 `o` 可对已保存的 Codex/Claude 子会话直接执行 resume
 - 新建会话（`n`/`F2`）中命令可以留空直接打开交互 shell，按 `↑/↓` 在最近目录间切换
 - 列表按 `o` 直接使用最近一次 cwd 一键打开会话；`--cwd` 打开的新目录也会进入最近目录
 - 退出/删除/清理/重命名/`cd` 后会刷新会话存储；异常退出时保留上一次刷新结果
@@ -418,14 +418,14 @@ perch-window.exe（独立 Win32 窗口）或 perch.exe（经典入口）
 
 ## 验证状态
 
-v1.3.6 通过格式检查、Clippy 和 261 项工作区测试。系统 ConPTY 与内置 OpenConsole 均已通过独立窗口冒烟测试，覆盖 Unicode 输入、窗口缩放、归档和关闭。ANSI 彩色输出和原行刷新在同轮对照中取得了较低的画面耗时，超长单行等场景仍有差距。详见 [实测报告](reports/v1.3.6.md)。
+v1.3.6 通过格式检查、Clippy 和 274 项主程序测试、1 项 `perch-open` 测试。系统 ConPTY 与内置 OpenConsole 均已通过独立窗口冒烟测试，覆盖 Unicode 输入、窗口缩放、归档和关闭。ANSI 彩色输出和原行刷新在同轮对照中取得了较低的画面耗时，超长单行等场景仍有差距。详见 [实测报告](reports/v1.3.6.md)。
 
 ## 已知限制
 
 - 仅 Windows 11 x64
 - Windows 11 的经典右键菜单项位于“显示更多选项”子菜单中
 - “等待输入提醒”使用宿主窗口闪烁 + 列表黄色 `●` 标记，不播放系统提示音，也不是独立托盘图标（经典入口与独立窗口均支持窗口闪烁）
-- 会话恢复会重新启动 shell/命令，恢复 cwd/命令/重命名/备注，并把本地 chat 归档回放到终端滚动缓冲；不恢复 Agent 进程或 Agent 内部子会话，恢复的纯 shell 需要重新启动 Agent；临时不可用的 cwd 会话会保留在记录中等待下次恢复
+- 会话恢复会重新启动 shell/命令，恢复 cwd/命令/重命名/备注；普通 Shell 会回放本地 chat 归档，曾运行 Agent 的会话会以干净 Shell 启动，避免旧 Agent 画面残留。列表按 `o` 可对已保存的 Codex/Claude 子会话直接执行 resume；临时不可用的 cwd 会话会保留在记录中等待下次恢复
 - 运行中 Agent 正在执行的会话在重启后会变成新的 shell/命令实例
 - 终端搜索高亮按字符列定位，宽字符（中文）行内高亮可能偏移 1 列左右；搜索基于打开时的回滚快照，之后新输出的内容需重新打开搜索
 - 主题只改变 Perch UI 配色；经典入口的终端字体可在宿主终端设置
