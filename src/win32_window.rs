@@ -534,17 +534,8 @@ impl Surface {
                 bottom: top + h,
             };
             unsafe {
-                SetBkColor(self.dc, bg);
-                ExtTextOutW(
-                    self.dc,
-                    0,
-                    0,
-                    ETO_OPAQUE,
-                    &rect,
-                    ptr::null(),
-                    0,
-                    ptr::null(),
-                );
+                SetDCBrushColor(self.dc, bg);
+                FillRect(self.dc, &rect, GetStockObject(DC_BRUSH) as HBRUSH);
             }
             x = end;
         }
@@ -563,7 +554,11 @@ impl Surface {
                 let Some((unit, columns)) = gdi_run_cell(row[x].symbol()) else {
                     break;
                 };
-                if row[x].skip || x + columns > row.len() || text_style(&row[x]) != style {
+                if row[x].skip
+                    || x + columns > row.len()
+                    || (columns == 2 && !is_wide_tail(row, x))
+                    || text_style(&row[x]) != style
+                {
                     break;
                 }
                 text.push(unit);
@@ -572,11 +567,9 @@ impl Surface {
             }
             if text.is_empty() {
                 text.extend(symbol.encode_utf16());
-                let columns = if row.get(x + 1).is_some_and(|cell| cell.skip) {
-                    2
-                } else {
-                    unicode_width::UnicodeWidthStr::width(symbol).max(1)
-                };
+                // A wide glyph at a pane edge may have had its continuation
+                // replaced by an overlay. Never consume that overlay cell.
+                let columns = 1 + usize::from(is_wide_tail(row, x));
                 x = (x + columns).min(row.len());
             }
             let rect = RECT {
@@ -606,6 +599,13 @@ impl Surface {
             }
         }
     }
+}
+
+fn is_wide_tail(row: &[Cell], x: usize) -> bool {
+    row.get(x + 1).is_some_and(|next| {
+        next.skip
+            || (next.symbol() == " " && unicode_width::UnicodeWidthStr::width(row[x].symbol()) == 2)
+    })
 }
 
 fn gdi_run_cell(symbol: &str) -> Option<(u16, usize)> {
@@ -947,5 +947,36 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
         | WM_MBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL => mouse_event(state, hwnd, message, wp, lp),
         _ => DefWindowProcW(hwnd, message, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repaint_erases_old_pixels_and_keeps_border_next_to_wide_text() {
+        let surface = Surface::new(ptr::null_mut(), (27, 19), (9, 19)).unwrap();
+        let mut text = Vec::new();
+        let mut advance = Vec::new();
+        let mut row = [Cell::default(), Cell::default(), Cell::default()];
+        for cell in &mut row {
+            cell.set_bg(Color::Red).set_symbol("X");
+        }
+        surface.paint_row(0, &row, &mut text, &mut advance);
+        for cell in &mut row {
+            cell.reset();
+        }
+        row[0].set_symbol("中");
+        row[1].set_symbol("┃").set_fg(Color::Cyan);
+        assert!(!is_wide_tail(&row, 0));
+        surface.paint_row(0, &row, &mut text, &mut advance);
+        let black = colors(&row[2]).1;
+        for y in 0..19 {
+            for x in 18..27 {
+                assert_eq!(unsafe { GetPixel(surface.dc, x, y) }, black);
+            }
+        }
+        assert!((0..19).any(|y| (9..18).any(|x| unsafe { GetPixel(surface.dc, x, y) } != black)));
     }
 }

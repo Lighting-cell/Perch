@@ -337,8 +337,7 @@ fn run(
     let wheel_lines = windows_focus::wheel_scroll_lines().clamp(1, 20) as i32;
     let mut last_wheel_scroll: Option<Instant> = None;
     let mut last_wheel_event: Option<Instant> = None;
-    let mut wheel_pending: i32 = 0;
-    let mut wheel_queue: Vec<(u32, bool, i32)> = Vec::new();
+    let mut pending_wheel: Option<(u32, bool, crossterm::event::MouseEvent)> = None;
     let mut name_checks: HashMap<u32, Instant> = HashMap::new();
     let frame_interval = match terminal {
         Frontend::Console(_) => Duration::from_millis(16),
@@ -363,61 +362,63 @@ fn run(
             || app.search.is_some()
             || app.edit.is_some()
         {
-            wheel_queue.clear();
-            wheel_pending = 0;
+            pending_wheel = None;
         }
-        if wheel_pending != 0 {
-            if let Some(id) = app.selected_id() {
-                while let Some(&(queued_id, queued_alternate, _)) = wheel_queue.first() {
-                    if queued_id == id && runtime.is_alternate_screen(queued_id) == queued_alternate
-                    {
-                        break;
-                    }
-                    wheel_queue.remove(0);
-                    wheel_pending = wheel_pending.saturating_sub(1);
-                }
-                if wheel_queue.is_empty() {
-                    wheel_pending = 0;
-                }
-                if let Some(&(queued_id, queued_alternate, amount)) = wheel_queue.first() {
-                    // One physical notch must produce one visual step.  The old
-                    // 4ms normal-screen drain let a Windows trackpad burst empty
-                    // the queue almost instantly; keep the same pacing for every
-                    // Agent and shell and only change the action (scroll vs PageUp).
-                    let interval = if queued_alternate {
-                        Duration::from_millis(90)
-                    } else {
-                        Duration::from_millis(24)
-                    };
-                    let now = Instant::now();
-                    let due = last_wheel_scroll
-                        .is_none_or(|last| now.saturating_duration_since(last) >= interval);
-                    if due {
-                        wheel_queue.remove(0);
-                        wheel_pending = wheel_pending.saturating_sub(1);
-                        let direction = amount.signum();
-                        app.clear_selection();
-                        if queued_alternate {
-                            let key = if direction > 0 {
-                                KeyCode::PageUp
-                            } else {
-                                KeyCode::PageDown
-                            };
-                            if let Err(err) =
-                                runtime.write_key(queued_id, KeyEvent::new(key, KeyModifiers::NONE))
-                            {
-                                diagnostics::log(format!("mouse scroll error: {err:#}"));
+        if let Some((queued_id, queued_alternate, wheel)) = pending_wheel {
+            if app.selected_id() == Some(queued_id)
+                && runtime.is_alternate_screen(queued_id) == queued_alternate
+            {
+                let agent = app.selected_session().is_some_and(app::session_is_agent);
+                let interval = if queued_alternate {
+                    Duration::from_millis(100)
+                } else if agent {
+                    Duration::from_millis(55)
+                } else {
+                    Duration::from_millis(24)
+                };
+                let now = Instant::now();
+                let due = last_wheel_scroll
+                    .is_none_or(|last| now.saturating_duration_since(last) >= interval);
+                if due {
+                    pending_wheel = None;
+                    let up = wheel.kind == MouseEventKind::ScrollUp;
+                    let direction = if up { 1 } else { -1 };
+                    app.clear_selection();
+                    if queued_alternate {
+                        if let Some((mode, encoding)) = runtime.inner_mouse_mode(queued_id) {
+                            if mode != crate::vt::MouseProtocolMode::None {
+                                if let Some(bytes) = encode_inner_mouse_with(
+                                    encoding,
+                                    wheel.kind,
+                                    wheel.column,
+                                    wheel.row,
+                                    wheel.modifiers,
+                                ) {
+                                    if let Err(err) = runtime.write_raw(queued_id, &bytes) {
+                                        diagnostics::log(format!("mouse scroll error: {err:#}"));
+                                    }
+                                }
+                            } else if !agent {
+                                let key = if up {
+                                    KeyCode::PageUp
+                                } else {
+                                    KeyCode::PageDown
+                                };
+                                if let Err(err) = runtime
+                                    .write_key(queued_id, KeyEvent::new(key, KeyModifiers::NONE))
+                                {
+                                    diagnostics::log(format!("mouse scroll error: {err:#}"));
+                                }
                             }
-                        } else {
-                            runtime.scroll(queued_id, direction * wheel_lines);
                         }
-                        last_wheel_scroll = Some(now);
-                        dirty = true;
+                    } else {
+                        runtime.scroll(queued_id, direction * if agent { 1 } else { wheel_lines });
                     }
+                    last_wheel_scroll = Some(now);
+                    dirty = true;
                 }
             } else {
-                wheel_queue.clear();
-                wheel_pending = 0;
+                pending_wheel = None;
             }
         }
 
@@ -445,7 +446,7 @@ fn run(
             }
         }
 
-        let mut poll_timeout = if wheel_pending != 0
+        let mut poll_timeout = if pending_wheel.is_some()
             || app
                 .sessions
                 .iter()
@@ -528,7 +529,9 @@ fn run(
                         && app.edit.is_none()
                         && !app.show_stats =>
                 {
-                    if mouse_over(mouse.column, mouse.row, workspace_area) {
+                    if app.horizontal_mouse(mouse) {
+                        dirty = true;
+                    } else if mouse_over(mouse.column, mouse.row, workspace_area) {
                         match mouse.kind {
                             MouseEventKind::ScrollUp => {
                                 if mouse.modifiers.contains(KeyModifiers::SHIFT) {
@@ -634,11 +637,6 @@ fn run(
                                 mouse.kind,
                                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                             ) {
-                                let direction = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
-                                    1
-                                } else {
-                                    -1
-                                };
                                 let now = Instant::now();
                                 let new_notch = last_wheel_event.is_none_or(|last| {
                                     now.saturating_duration_since(last) >= Duration::from_millis(20)
@@ -647,13 +645,15 @@ fn run(
                                     last_wheel_event = Some(now);
                                     if let Some(id) = app.selected_id() {
                                         let alternate = runtime.is_alternate_screen(id);
-                                        if wheel_queue.len() < 4
-                                            && wheel_queue.last().copied()
-                                                != Some((id, alternate, direction))
-                                        {
-                                            wheel_queue.push((id, alternate, direction));
-                                            wheel_pending += 1;
-                                        }
+                                        pending_wheel = Some((
+                                            id,
+                                            alternate,
+                                            crossterm::event::MouseEvent {
+                                                column: col,
+                                                row,
+                                                ..mouse
+                                            },
+                                        ));
                                     }
                                 }
                             } else if let Some((mode, encoding)) = inner_mouse {
@@ -691,7 +691,9 @@ fn run(
                                     MouseEventKind::Up(MouseButton::Left) => {
                                         if let Some(selection) = app.selection {
                                             if selection.is_empty() {
-                                                let _ = runtime.click_move_cursor(id, row, col);
+                                                if runtime.click_move_cursor(id, row, col) {
+                                                    app.invalidate_command_input(id);
+                                                }
                                                 app.clear_selection();
                                             } else {
                                                 copy_selection(app, runtime);
@@ -1082,7 +1084,7 @@ fn execute_action(
                 if let Err(err) = result {
                     diagnostics::log(format!("write key error: {err:#}"));
                     app.set_status(format!("写入失败: {err}"));
-                } else {
+                } else if !runtime.is_alternate_screen(id) {
                     app.record_key_input(id, key);
                 }
             }
@@ -1097,11 +1099,26 @@ fn execute_action(
                     if !bracketed && text.contains(['\n', '\r']) {
                         app.note_submitted(id);
                     }
-                    app.record_paste_input(id, &text, !bracketed);
+                    if !runtime.is_alternate_screen(id) {
+                        app.record_paste_input(id, &text, !bracketed);
+                    }
                 }
             }
         }
-        Action::Scroll { id, delta } => runtime.scroll(id, delta),
+        Action::Scroll { id, delta } => {
+            if runtime.is_alternate_screen(id) {
+                let code = if delta > 0 {
+                    KeyCode::PageUp
+                } else {
+                    KeyCode::PageDown
+                };
+                if let Err(err) = runtime.write_key(id, KeyEvent::new(code, KeyModifiers::NONE)) {
+                    diagnostics::log(format!("terminal paging error: {err:#}"));
+                }
+            } else {
+                runtime.scroll(id, delta);
+            }
+        }
         Action::SearchJump { id, line } => runtime.scroll_to_line(id, line),
         Action::Kill(id) => {
             runtime.kill(id);
@@ -1388,7 +1405,9 @@ fn paste_clipboard(id: u32, runtime: &mut Runtime, app: &mut App, image_first: b
             if !bracketed && payload.contains(['\n', '\r']) {
                 app.note_submitted(id);
             }
-            app.record_paste_input(id, &payload, !bracketed);
+            if !runtime.is_alternate_screen(id) {
+                app.record_paste_input(id, &payload, !bracketed);
+            }
             app.set_status(label);
         }
     } else {

@@ -172,6 +172,8 @@ fn set_frame_cursor(frame: &mut Frame, app: &App, position: (u16, u16)) {
 }
 
 fn draw_frame(frame: &mut Frame, app: &App, rt: &Runtime, native: bool) {
+    app.list_rail.set(None);
+    app.workspace_rail.set(None);
     app.ime_anchor.set(None);
     app.ime_anchor_hidden.set(false);
     app.frame_cursor.set(None);
@@ -465,9 +467,9 @@ fn draw_horizontal_scrollbar(
     viewport: usize,
     offset: usize,
     theme: Theme,
-) {
+) -> Option<crate::app::HorizontalRail> {
     if area.width == 0 || area.height == 0 || viewport == 0 || total <= viewport {
-        return;
+        return None;
     }
     let width = area.width as usize;
     let max_offset = total - viewport;
@@ -477,12 +479,20 @@ fn draw_horizontal_scrollbar(
     let mut cells = Vec::with_capacity(width);
     for index in 0..width {
         if index >= thumb_left && index < thumb_left + thumb_len {
-            cells.push(Span::styled("█", Style::default().fg(theme.accent_cyan)));
+            cells.push(Span::styled("━", Style::default().fg(theme.accent_cyan)));
         } else {
             cells.push(Span::styled("─", Style::default().fg(theme.border_idle)));
         }
     }
     frame.render_widget(Paragraph::new(Line::from(cells)), area);
+    Some(crate::app::HorizontalRail {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        thumb: thumb_left as u16,
+        thumb_width: thumb_len as u16,
+        max_offset,
+    })
 }
 
 fn line_display_width(line: &Line<'_>) -> usize {
@@ -493,9 +503,7 @@ fn line_display_width(line: &Line<'_>) -> usize {
 }
 
 fn display_width_usize(text: &str) -> usize {
-    text.chars()
-        .map(|character| if (character as u32) >= 0x1100 { 2 } else { 1 })
-        .sum()
+    unicode_width::UnicodeWidthStr::width(text)
 }
 
 fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
@@ -665,14 +673,14 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
         );
     }
     if horizontal {
-        draw_horizontal_scrollbar(
+        app.list_rail.set(draw_horizontal_scrollbar(
             frame,
             Rect::new(inner.x, inner.y + inner.height - 1, content_width, 1),
             max_width,
             usize::from(content_width),
             scroll_x,
             theme,
-        );
+        ));
     }
 }
 
@@ -1038,13 +1046,6 @@ fn draw_workspace(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled(path.clone(), path_style),
     ]);
     let path_area = Rect::new(inner.x, inner.y, inner.width, 1);
-    frame.render_widget(
-        Paragraph::new(path_line).scroll((
-            0,
-            app.workspace_scroll_x.get().min(u16::MAX as usize) as u16,
-        )),
-        path_area,
-    );
 
     let list_area = Rect::new(
         inner.x,
@@ -1053,6 +1054,7 @@ fn draw_workspace(frame: &mut Frame, app: &App, area: Rect) {
         inner.height.saturating_sub(1),
     );
     if list_area.height == 0 {
+        frame.render_widget(Paragraph::new(path_line), path_area);
         app.workspace_page_rows.set(0);
         return;
     }
@@ -1062,7 +1064,11 @@ fn draw_workspace(frame: &mut Frame, app: &App, area: Rect) {
         .items
         .iter()
         .map(|item| {
-            let hint = if item.parent { 8 } else { 0 };
+            let hint = if item.parent {
+                display_width_usize("  返回上级")
+            } else {
+                0
+            };
             display_width_usize(&item.name) + 4 + hint
         })
         .max()
@@ -1085,6 +1091,20 @@ fn draw_workspace(frame: &mut Frame, app: &App, area: Rect) {
     let max_scroll_x = max_width.saturating_sub(usize::from(content_width));
     let scroll_x = app.workspace_scroll_x.get().min(max_scroll_x);
     app.workspace_scroll_x.set(scroll_x);
+    frame.render_widget(
+        Paragraph::new(path_line).scroll((0, scroll_x.min(u16::MAX as usize) as u16)),
+        path_area,
+    );
+    if horizontal {
+        app.workspace_rail.set(draw_horizontal_scrollbar(
+            frame,
+            Rect::new(list_area.x, list_area.bottom() - 1, content_width, 1),
+            max_width,
+            usize::from(content_width),
+            scroll_x,
+            theme,
+        ));
+    }
 
     if total == 0 {
         let empty = Paragraph::new(Line::from(Span::styled(
@@ -1096,21 +1116,6 @@ fn draw_workspace(frame: &mut Frame, app: &App, area: Rect) {
         app.workspace_content_bounds
             .set(Some((content_area.x, content_area.x + content_area.width)));
         frame.render_widget(empty, content_area);
-        if horizontal {
-            draw_horizontal_scrollbar(
-                frame,
-                Rect::new(
-                    list_area.x,
-                    list_area.y + list_area.height - 1,
-                    content_width,
-                    1,
-                ),
-                max_width,
-                usize::from(content_width),
-                scroll_x,
-                theme,
-            );
-        }
         return;
     }
 
@@ -1190,21 +1195,6 @@ fn draw_workspace(frame: &mut Frame, app: &App, area: Rect) {
         ) {
             app.workspace_scrollbar.set(Some((bar_x, top, bottom)));
         }
-    }
-    if horizontal {
-        draw_horizontal_scrollbar(
-            frame,
-            Rect::new(
-                list_area.x,
-                list_area.y + list_area.height - 1,
-                content_width,
-                1,
-            ),
-            max_width,
-            usize::from(content_width),
-            scroll_x,
-            theme,
-        );
     }
 }
 
@@ -1356,7 +1346,7 @@ fn draw_status(frame: &mut Frame, app: &App, rt: &Runtime, area: Rect) {
     }
     let hints = match app.focus {
         Focus::List => format!(
-            "↑/↓ 选择  Enter 进入  Alt+1..9 快切  {} 新建  {} 删除  {} 清理  {} 折叠  {} 重命名  {} 备注  {} 最近目录  {} 统计  {} 退出",
+            "↑/↓ 选择  Enter 进入  Alt+1..9 快切  {} 新建  {} 删除  {} 清理  {} 折叠  {} 重命名  {} 备注  {} 最近目录  {} Agent 统计  h Shell 历史  {} 退出",
             app.config.key_new_session,
             app.config.key_delete,
             app.config.key_cleanup,
@@ -1607,7 +1597,11 @@ fn draw_stats(frame: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )
         .title(Span::styled(
-            " Agent 历史统计 ",
+            if app.show_shell_history {
+                " Shell 命令历史 "
+            } else {
+                " Agent 历史统计 "
+            },
             Style::default()
                 .fg(theme.accent_cyan)
                 .add_modifier(Modifier::BOLD),
@@ -1622,141 +1616,149 @@ fn draw_stats(frame: &mut Frame, app: &App, area: Rect) {
     let detail_style = Style::default().fg(theme.popup_fg);
     let muted_style = Style::default().fg(theme.text_secondary);
     let mut raw: Vec<(String, Style)> = Vec::new();
-    let summaries = app.stats.summaries();
-    if summaries.is_empty() {
-        raw.push((
-            " 暂无历史数据：Agent 产生模型/token/上下文/额度后会按时间采样。".to_string(),
-            detail_style,
-        ));
-    } else {
-        for summary in &summaries {
-            let mut head = format!(" {}", summary.agent);
-            if let Some(model) = &summary.model {
-                head.push_str(" · ");
-                head.push_str(short_model(model));
-            }
-            head.push_str(&format!("   记录 {} 条", summary.samples));
-            raw.push((head, head_style));
-            let mut detail = String::from("   ");
-            match summary.latest_tokens {
-                Some(tokens) => detail.push_str(&format!("tokens {} ", format_tokens(tokens))),
-                None => detail.push_str("tokens — "),
-            }
-            let has_breakdown = summary.latest_input.is_some()
-                || summary.latest_output.is_some()
-                || summary.latest_cached.is_some();
-            if has_breakdown {
-                detail.push_str("(in ");
-                match summary.latest_input {
-                    Some(input) => detail.push_str(&format_tokens(input)),
-                    None => detail.push('—'),
-                }
-                detail.push_str(" / out ");
-                match summary.latest_output {
-                    Some(output) => detail.push_str(&format_tokens(output)),
-                    None => detail.push('—'),
-                }
-                detail.push_str(" / cache ");
-                match summary.latest_cached {
-                    Some(cached) => detail.push_str(&format_tokens(cached)),
-                    None => detail.push('—'),
-                }
-                detail.push_str(") ");
-            }
-            if let (Some(tokens), Some(peak)) = (summary.latest_tokens, summary.peak_tokens) {
-                if peak > tokens {
-                    detail.push_str(&format!("峰值 {} ", format_tokens(peak)));
-                }
-            }
-            match summary.latest_context {
-                Some(context) => detail.push_str(&format!("ctx {:.0}%  ", context)),
-                None => detail.push_str("ctx —  "),
-            }
-            match &summary.latest_quota {
-                Some(quota) => detail.push_str(&format!("额度 {}  ", quota)),
-                None => detail.push_str("额度 —  "),
-            }
-            let age = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .ok()
-                .map(|now| now.as_secs().saturating_sub(summary.last_at))
-                .unwrap_or(0);
-            detail.push_str(&format!("({} ago)", format_reset(Duration::from_secs(age))));
-            raw.push((detail, detail_style));
-        }
-    }
-    raw.push((
-        format!(" 最近 Shell 命令（共 {} 条）", app.stats.commands.len()),
-        head_style,
-    ));
-    if app.stats.commands.is_empty() {
-        raw.push((
-            "   暂无 Shell 命令记录（在普通 shell 中按 Enter 提交命令后自动记录）".to_string(),
-            muted_style,
-        ));
-    } else {
-        for command in app.stats.commands.iter().rev() {
-            let age = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .ok()
-                .map(|now| now.as_secs().saturating_sub(command.at))
-                .unwrap_or(0);
-            let name = command
-                .session_name
-                .as_deref()
-                .filter(|name| !name.is_empty())
-                .unwrap_or("shell");
+    if !app.show_shell_history {
+        let summaries = app.stats.summaries();
+        if summaries.is_empty() {
             raw.push((
-                format!(
-                    "  {}  {} · {} · {}  {}",
-                    format_reset(Duration::from_secs(age)),
-                    command.shell,
-                    name,
-                    command.cwd,
-                    command.command
-                ),
+                " 暂无历史数据：Agent 产生模型/token/上下文/额度后会按时间采样。".to_string(),
                 detail_style,
             ));
+        } else {
+            for summary in &summaries {
+                let mut head = format!(" {}", summary.agent);
+                if let Some(model) = &summary.model {
+                    head.push_str(" · ");
+                    head.push_str(short_model(model));
+                }
+                head.push_str(&format!("   记录 {} 条", summary.samples));
+                raw.push((head, head_style));
+                let mut detail = String::from("   ");
+                match summary.latest_tokens {
+                    Some(tokens) => detail.push_str(&format!("tokens {} ", format_tokens(tokens))),
+                    None => detail.push_str("tokens — "),
+                }
+                let has_breakdown = summary.latest_input.is_some()
+                    || summary.latest_output.is_some()
+                    || summary.latest_cached.is_some();
+                if has_breakdown {
+                    detail.push_str("(in ");
+                    match summary.latest_input {
+                        Some(input) => detail.push_str(&format_tokens(input)),
+                        None => detail.push('—'),
+                    }
+                    detail.push_str(" / out ");
+                    match summary.latest_output {
+                        Some(output) => detail.push_str(&format_tokens(output)),
+                        None => detail.push('—'),
+                    }
+                    detail.push_str(" / cache ");
+                    match summary.latest_cached {
+                        Some(cached) => detail.push_str(&format_tokens(cached)),
+                        None => detail.push('—'),
+                    }
+                    detail.push_str(") ");
+                }
+                if let (Some(tokens), Some(peak)) = (summary.latest_tokens, summary.peak_tokens) {
+                    if peak > tokens {
+                        detail.push_str(&format!("峰值 {} ", format_tokens(peak)));
+                    }
+                }
+                match summary.latest_context {
+                    Some(context) => detail.push_str(&format!("ctx {:.0}%  ", context)),
+                    None => detail.push_str("ctx —  "),
+                }
+                match &summary.latest_quota {
+                    Some(quota) => detail.push_str(&format!("额度 {}  ", quota)),
+                    None => detail.push_str("额度 —  "),
+                }
+                let age = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .ok()
+                    .map(|now| now.as_secs().saturating_sub(summary.last_at))
+                    .unwrap_or(0);
+                detail.push_str(&format!("({} ago)", format_reset(Duration::from_secs(age))));
+                raw.push((detail, detail_style));
+            }
         }
     }
-    raw.push((
-        format!(" 最近工具调用（共 {} 条）", app.stats.tools.len()),
-        head_style,
-    ));
-    if app.stats.tools.is_empty() {
+    if app.show_shell_history {
+        let commands = app
+            .stats
+            .commands
+            .iter()
+            .rev()
+            .filter(|command| command.tracked);
         raw.push((
-            "   暂无工具调用记录（Codex/Claude/Qoder 等产生工具调用后自动记录）".to_string(),
-            muted_style,
+            format!(" 最近 Shell 命令（共 {} 条）", commands.clone().count()),
+            head_style,
         ));
+        if commands.clone().next().is_none() {
+            raw.push((
+                "   暂无 Shell 命令记录（在普通 shell 中按 Enter 提交命令后自动记录）".to_string(),
+                muted_style,
+            ));
+        } else {
+            for command in commands {
+                let age = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .ok()
+                    .map(|now| now.as_secs().saturating_sub(command.at))
+                    .unwrap_or(0);
+                let name = command
+                    .session_name
+                    .as_deref()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("shell");
+                raw.push((
+                    format!(
+                        "  {}  {} · {} · {}  {}",
+                        format_reset(Duration::from_secs(age)),
+                        command.shell,
+                        name,
+                        command.cwd,
+                        command.command
+                    ),
+                    detail_style,
+                ));
+            }
+        }
     } else {
-        for tool in app.stats.tools.iter().rev() {
-            let age = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .ok()
-                .map(|now| now.as_secs().saturating_sub(tool.at))
-                .unwrap_or(0);
-            let mut line = format!(
-                "  {}  {} · {}",
-                format_reset(Duration::from_secs(age)),
-                tool.agent,
-                tool.tool
-            );
-            if let Some(model) = &tool.model {
-                line.push_str(" (");
-                line.push_str(short_model(model));
-                line.push(')');
+        raw.push((
+            format!(" 最近工具调用（共 {} 条）", app.stats.tools.len()),
+            head_style,
+        ));
+        if app.stats.tools.is_empty() {
+            raw.push((
+                "   暂无工具调用记录（Codex/Claude/Qoder 等产生工具调用后自动记录）".to_string(),
+                muted_style,
+            ));
+        } else {
+            for tool in app.stats.tools.iter().rev() {
+                let age = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .ok()
+                    .map(|now| now.as_secs().saturating_sub(tool.at))
+                    .unwrap_or(0);
+                let mut line = format!(
+                    "  {}  {} · {}",
+                    format_reset(Duration::from_secs(age)),
+                    tool.agent,
+                    tool.tool
+                );
+                if let Some(model) = &tool.model {
+                    line.push_str(" (");
+                    line.push_str(short_model(model));
+                    line.push(')');
+                }
+                if !tool.detail.is_empty() {
+                    line.push_str("  ");
+                    line.push_str(&tool.detail);
+                }
+                raw.push((line, detail_style));
             }
-            if !tool.detail.is_empty() {
-                line.push_str("  ");
-                line.push_str(&tool.detail);
-            }
-            raw.push((line, detail_style));
         }
     }
-    raw.push((
-        " ↑/↓ PgUp/PgDn 滚动 · Esc 或统计键关闭".to_string(),
-        muted_style,
-    ));
+    raw.push((" ↑/↓ PgUp/PgDn 滚动 · Esc 关闭".to_string(), muted_style));
 
     let max_text_width = width.saturating_sub(4) as usize;
     let mut lines: Vec<Line> = Vec::new();
@@ -1968,7 +1970,7 @@ mod tests {
             vec![crate::app::SearchLine::plain("hello world".to_string())],
         );
         app.handle_key(crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Char('h'),
+            crossterm::event::KeyCode::Char('e'),
             crossterm::event::KeyModifiers::NONE,
         ));
         let (events, _receiver) = std::sync::mpsc::channel();

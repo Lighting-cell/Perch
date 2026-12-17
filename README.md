@@ -47,7 +47,7 @@ Perch 是用 Rust 编写的终端宿主，支持独立 Win32 窗口和经典终�
 - 会话重命名与备注：列表按 `r` 重命名、按 `m` 添加备注，随会话一起持久化
 - 终端搜索与整段复制：`Ctrl+F` 搜索回滚缓冲并高亮跳转，`Ctrl+Shift+A` 复制当前会话整段输出
 - 主题与快捷键：`theme = "dark" / "high-contrast" / "light"`；核心快捷键可通过配置覆盖
-- 历史统计：按 Agent/模型记录 token 明细（总量/输入/输出/缓存/峰值）、上下文和额度变化，同时记录历史工具调用（工具名、完整命令明细、模型与时间）以及 Shell 命令（Shell、cwd、会话名、命令），按 `s` 查看并支持滚动；长记录自动换行不截断，缺失项显示 `tokens —` / `ctx —` / `额度 —`
+- 历史统计：列表按 `s` 查看 Agent 用量与工具调用；按 `h` 单独查看 Shell 命令和工作目录。长记录自动换行。Shell 记录跳过无法还原的补全、历史召回和旧版按键拼接记录。
 - 终端输入：Agent 会话中 `Shift+Enter` 发送 CSI-u 换行事件，普通 Shell 的 Enter 行为保持不变；探针同时识别 SSH、WSL、Docker、kubectl exec 和 PowerShell 远程会话并在列表中标注连接类型
 - 更新检查：可选配置 `update_check` + `update_url`，后台检查新版本并在状态栏提示
 - 自研 Rust 终端内核：`src/vt.rs` 提供 VT/ANSI 解析器、屏幕网格、宽字符、滚动缓冲、备用屏幕、鼠标协议模式；`src/conpty.rs` 直接调用 Windows `CreatePseudoConsole`/`ResizePseudoConsole`/`CreateProcessW` 启动 shell，不再依赖 `vt100` 与 `portable-pty`

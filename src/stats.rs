@@ -40,6 +40,8 @@ pub struct ToolCallEntry {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommandEntry {
+    #[serde(default)]
+    pub tracked: bool,
     pub at: u64,
     #[serde(default)]
     pub session_name: Option<String>,
@@ -443,6 +445,7 @@ mod tests {
     fn records_shell_commands_and_trims_history() {
         let mut store = StatsStore::default();
         store.record_command(CommandEntry {
+            tracked: true,
             at: 1,
             session_name: Some("build".into()),
             shell: "PowerShell".into(),
@@ -450,6 +453,7 @@ mod tests {
             command: "cargo test".into(),
         });
         store.record_command(CommandEntry {
+            tracked: true,
             at: 2,
             session_name: None,
             shell: "cmd".into(),
@@ -460,6 +464,7 @@ mod tests {
         assert_eq!(store.commands[0].cwd, "D:/work/project");
         for index in 0..510 {
             store.record_command(CommandEntry {
+                tracked: true,
                 at: index + 10,
                 session_name: None,
                 shell: "cmd".into(),

@@ -186,6 +186,30 @@ pub struct WorkspaceDrag {
     pub moved: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct HorizontalRail {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub thumb: u16,
+    pub thumb_width: u16,
+    pub max_offset: usize,
+}
+
+#[derive(Default)]
+struct CommandDraft {
+    text: Vec<char>,
+    cursor: usize,
+    uncertain: bool,
+}
+
+impl CommandDraft {
+    fn insert(&mut self, ch: char) {
+        self.text.insert(self.cursor, ch);
+        self.cursor += 1;
+    }
+}
+
 impl WorkspaceState {
     fn new(root: PathBuf) -> Self {
         Self {
@@ -214,6 +238,7 @@ pub struct App {
     pub edit: Option<EditState>,
     pub search: Option<SearchState>,
     pub show_stats: bool,
+    pub show_shell_history: bool,
     pub stats_scroll: usize,
     pub stats_max_scroll: std::cell::Cell<usize>,
     pub list_hit_rows: std::cell::RefCell<Vec<(u16, Option<usize>)>>,
@@ -229,6 +254,9 @@ pub struct App {
     pub workspace_scrollbar: std::cell::Cell<Option<(u16, u16, u16)>>,
     pub workspace_content_bounds: std::cell::Cell<Option<(u16, u16)>>,
     pub list_scroll_x: std::cell::Cell<usize>,
+    pub list_rail: std::cell::Cell<Option<HorizontalRail>>,
+    pub workspace_rail: std::cell::Cell<Option<HorizontalRail>>,
+    horizontal_drag: Option<(bool, u16)>,
     pub workspace_drag: Option<WorkspaceDrag>,
     form_submitting: bool,
     pub stats: StatsStore,
@@ -236,7 +264,7 @@ pub struct App {
     pub stats_pending_written: bool,
     stats_last: HashMap<SessionId, (Instant, StatsFingerprint)>,
     last_tools: HashMap<SessionId, (String, String)>,
-    command_buffers: HashMap<SessionId, String>,
+    command_buffers: HashMap<SessionId, CommandDraft>,
     pending_notifications: Vec<SessionId>,
     pub update_notice: Option<String>,
     retained_sessions: Vec<StoredSession>,
@@ -268,6 +296,7 @@ impl App {
             edit: None,
             search: None,
             show_stats: false,
+            show_shell_history: false,
             stats_scroll: 0,
             stats_max_scroll: std::cell::Cell::new(0),
             list_hit_rows: std::cell::RefCell::new(Vec::new()),
@@ -283,6 +312,9 @@ impl App {
             workspace_scrollbar: std::cell::Cell::new(None),
             workspace_content_bounds: std::cell::Cell::new(None),
             list_scroll_x: std::cell::Cell::new(0),
+            list_rail: std::cell::Cell::new(None),
+            workspace_rail: std::cell::Cell::new(None),
+            horizontal_drag: None,
             workspace_drag: None,
             form_submitting: false,
             stats: StatsStore::default(),
@@ -426,6 +458,53 @@ impl App {
         self.list_scroll_x.set(next.max(0) as usize);
     }
 
+    pub fn horizontal_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::{MouseButton::Left, MouseEventKind::*};
+        if mouse.kind == Up(Left) {
+            return self.horizontal_drag.take().is_some();
+        }
+        if mouse.kind == Down(Left) {
+            self.horizontal_drag = None;
+            for (workspace, rail) in [
+                (false, self.list_rail.get()),
+                (true, self.workspace_rail.get()),
+            ] {
+                let Some(rail) = rail else { continue };
+                let column = mouse.column.saturating_sub(rail.x);
+                if mouse.row != rail.y || mouse.column < rail.x || column >= rail.width {
+                    continue;
+                }
+                let grab = if (rail.thumb..rail.thumb + rail.thumb_width).contains(&column) {
+                    self.horizontal_drag = Some((workspace, column - rail.thumb));
+                    return true;
+                } else {
+                    rail.thumb_width / 2
+                };
+                self.horizontal_drag = Some((workspace, grab));
+                break;
+            }
+        } else if mouse.kind != Drag(Left) {
+            return false;
+        }
+        let Some((workspace, grab)) = self.horizontal_drag else {
+            return false;
+        };
+        let (rail, offset) = if workspace {
+            (self.workspace_rail.get(), &self.workspace_scroll_x)
+        } else {
+            (self.list_rail.get(), &self.list_scroll_x)
+        };
+        if let Some(rail) = rail {
+            let travel = usize::from(rail.width - rail.thumb_width);
+            if travel > 0 {
+                let left = usize::from(mouse.column.saturating_sub(rail.x).saturating_sub(grab))
+                    .min(travel);
+                offset.set((left * rail.max_offset + travel / 2) / travel);
+            }
+        }
+        true
+    }
+
     pub fn begin_workspace_drag(&mut self, index: usize) -> bool {
         let Some(item) = self.workspace.items.get(index) else {
             return false;
@@ -550,8 +629,15 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<Action> {
         if self.show_stats {
-            if key.code == KeyCode::Esc || keys::matches(&self.config.key_stats, key) {
+            let shell_key = key.code == KeyCode::Char('h') && key.modifiers.is_empty();
+            if key.code == KeyCode::Esc
+                || (shell_key && self.show_shell_history)
+                || (keys::matches(&self.config.key_stats, key) && !self.show_shell_history)
+            {
                 self.show_stats = false;
+                self.stats_scroll = 0;
+            } else if shell_key || keys::matches(&self.config.key_stats, key) {
+                self.show_shell_history = shell_key;
                 self.stats_scroll = 0;
             } else {
                 let max = self.stats_max_scroll.get();
@@ -595,8 +681,10 @@ impl App {
             self.open_new_session();
             return Vec::new();
         }
-        if self.focus == Focus::List && keys::matches(&self.config.key_stats, key) {
+        let shell_key = key.code == KeyCode::Char('h') && key.modifiers.is_empty();
+        if self.focus == Focus::List && (shell_key || keys::matches(&self.config.key_stats, key)) {
             self.show_stats = true;
+            self.show_shell_history = shell_key;
             self.stats_scroll = 0;
             return Vec::new();
         }
@@ -1481,6 +1569,8 @@ impl App {
                 session.resume_command = None;
             }
             session.restoring_agent = false;
+            session.agent_launch_pending_until = None;
+            self.command_buffers.remove(&id);
             session.metrics = AgentMetrics::default();
             session.quota = None;
             session.activity = crate::session::Activity::default();
@@ -1556,6 +1646,7 @@ impl App {
     pub fn apply_agent_exited(&mut self, id: SessionId) {
         if let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) {
             session.agent_active = false;
+            session.agent_launch_pending_until = None;
             session.agent_pid = None;
             session.agent_cwd = None;
             session.pending_running_until = None;
@@ -1607,60 +1698,95 @@ impl App {
         let Some(session) = self.sessions.iter().find(|session| session.id == id) else {
             return;
         };
-        if session_is_agent(session) {
+        if session_is_agent(session) || session.connection.is_remote() {
             return;
         }
+        if key.code == KeyCode::Enter && !key.modifiers.contains(KeyModifiers::ALT) {
+            self.commit_command_buffer(id);
+            return;
+        }
+        let draft = self.command_buffers.entry(id).or_default();
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.command_buffers.entry(id).or_default().push(c);
+            KeyCode::Char(c) if plain => draft.insert(c),
+            KeyCode::Backspace if plain && draft.cursor > 0 => {
+                draft.cursor -= 1;
+                draft.text.remove(draft.cursor);
             }
-            KeyCode::Backspace => {
-                self.command_buffers.entry(id).or_default().pop();
+            KeyCode::Delete if plain && draft.cursor < draft.text.len() => {
+                draft.text.remove(draft.cursor);
             }
-            KeyCode::Tab if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.command_buffers.entry(id).or_default().push('\t')
+            KeyCode::Left if plain => draft.cursor = draft.cursor.saturating_sub(1),
+            KeyCode::Right if plain => draft.cursor = (draft.cursor + 1).min(draft.text.len()),
+            KeyCode::Home if plain => draft.cursor = 0,
+            KeyCode::End if plain => draft.cursor = draft.text.len(),
+            KeyCode::Esc if session.spec.shell == ShellKind::Cmd => {
+                *draft = CommandDraft::default()
             }
-            KeyCode::Enter if !key.modifiers.contains(KeyModifiers::ALT) => {
-                self.commit_command_buffer(id);
+            KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                *draft = CommandDraft::default()
             }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.command_buffers.entry(id).or_default().clear();
-            }
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.command_buffers.entry(id).or_default().clear();
-            }
+            KeyCode::Backspace | KeyCode::Delete if plain => {}
+            // Completion, recall and shell-specific bindings can replace the line.
+            KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::F(_)
+            | KeyCode::Char(_)
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Insert
+            | KeyCode::Backspace
+            | KeyCode::Delete
+            | KeyCode::Esc => draft.uncertain = true,
             _ => {}
         }
+    }
+
+    pub fn invalidate_command_input(&mut self, id: SessionId) {
+        self.command_buffers.entry(id).or_default().uncertain = true;
     }
 
     pub fn record_paste_input(&mut self, id: SessionId, text: &str, commit_lines: bool) {
         let Some(session) = self.sessions.iter().find(|session| session.id == id) else {
             return;
         };
-        if session_is_agent(session) {
+        if session_is_agent(session) || session.connection.is_remote() {
             return;
         }
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         let mut parts = normalized.split('\n').peekable();
         while let Some(part) = parts.next() {
-            self.command_buffers.entry(id).or_default().push_str(part);
+            let draft = self.command_buffers.entry(id).or_default();
+            for ch in part.chars() {
+                if ch.is_control() {
+                    draft.uncertain = true;
+                } else {
+                    draft.insert(ch);
+                }
+            }
             if parts.peek().is_some() {
                 if commit_lines {
                     self.commit_command_buffer(id);
                 } else {
-                    self.command_buffers.entry(id).or_default().push('\n');
+                    self.command_buffers.entry(id).or_default().insert('\n');
                 }
             }
         }
     }
 
     fn commit_command_buffer(&mut self, id: SessionId) {
-        let command = self.command_buffers.remove(&id).unwrap_or_default();
-        let command = command.trim().to_string();
+        let draft = self.command_buffers.remove(&id).unwrap_or_default();
+        if draft.uncertain {
+            return;
+        }
+        let command: String = draft.text.into_iter().collect();
+        let command = command.trim().to_owned();
         if command.is_empty() {
             return;
         }
@@ -1674,7 +1800,9 @@ impl App {
         let shell = session.spec.shell.label().to_string();
         let cwd = session.effective_cwd().display().to_string();
         let connection = connection_kind_from_command(&command);
+        let launches_agent = command_starts_agent(&command);
         self.stats.record_command(CommandEntry {
+            tracked: true,
             at: stats::now_epoch(),
             session_name,
             shell,
@@ -1682,6 +1810,11 @@ impl App {
             command,
         });
         self.stats_dirty = true;
+        if launches_agent {
+            if let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) {
+                session.agent_launch_pending_until = Some(Instant::now() + Duration::from_secs(2));
+            }
+        }
         if let Some(connection) = connection {
             self.apply_connection(id, Some(connection));
         }
@@ -2077,6 +2210,9 @@ fn connection_kind_from_command(command: &str) -> Option<ConnectionKind> {
 pub(crate) fn session_is_agent(session: &Session) -> bool {
     session.agent_active
         || session.restoring_agent
+        || session
+            .agent_launch_pending_until
+            .is_some_and(|until| Instant::now() < until)
         || (matches!(session.agent, AgentKind::Unknown)
             && command_starts_agent(&session.spec.command))
 }
@@ -2702,6 +2838,62 @@ mod tests {
         }
         app.record_key_input(1, KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
         assert_eq!(app.stats.commands.last().unwrap().command, "echo line");
+    }
+
+    #[test]
+    fn shell_history_tracks_cursor_edits_and_skips_completion() {
+        let mut app = app_with_sessions(1);
+        let mut key = |code| app.record_key_input(1, KeyEvent::new(code, KeyModifiers::NONE));
+        for ch in "echo ab".chars() {
+            key(KeyCode::Char(ch));
+        }
+        key(KeyCode::Left);
+        key(KeyCode::Char('x'));
+        key(KeyCode::Enter);
+        for ch in "cd da".chars() {
+            key(KeyCode::Char(ch));
+        }
+        key(KeyCode::Tab);
+        key(KeyCode::Enter);
+        assert_eq!(app.stats.commands.len(), 1);
+        assert_eq!(app.stats.commands[0].command, "echo axb");
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert!(app.show_stats && app.show_shell_history);
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(app.show_stats && !app.show_shell_history);
+    }
+
+    #[test]
+    fn dragging_horizontal_thumbs_moves_only_their_own_panel() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let mut app = app_with_sessions(1);
+        let rail = HorizontalRail {
+            x: 2,
+            y: 10,
+            width: 20,
+            thumb: 0,
+            thumb_width: 5,
+            max_offset: 60,
+        };
+        app.list_rail.set(Some(rail));
+        app.workspace_rail
+            .set(Some(HorizontalRail { y: 20, ..rail }));
+        for (row, workspace) in [(10, false), (20, true)] {
+            for (kind, column, y) in [
+                (MouseEventKind::Down(MouseButton::Left), 3, row),
+                (MouseEventKind::Drag(MouseButton::Left), 50, row + 1),
+                (MouseEventKind::Up(MouseButton::Left), 50, row + 1),
+            ] {
+                assert!(app.horizontal_mouse(MouseEvent {
+                    kind,
+                    column,
+                    row: y,
+                    modifiers: KeyModifiers::NONE
+                }));
+            }
+            assert_eq!(app.list_scroll_x.get(), 60);
+            assert_eq!(app.workspace_scroll_x.get(), if workspace { 60 } else { 0 });
+        }
     }
 
     #[test]
