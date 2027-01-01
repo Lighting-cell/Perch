@@ -1,4 +1,9 @@
-use crate::{app::App, pty::Runtime, ui};
+use crate::{
+    app::{App, Focus},
+    pty::Runtime,
+    session::SessionId,
+    ui,
+};
 use anyhow::{Context, Result};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -68,12 +73,33 @@ pub struct Window {
     pump_deferred: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputTarget {
+    List,
+    Terminal(SessionId),
+    Editor,
+}
+
+fn input_target(app: &App) -> InputTarget {
+    if app.edit.is_some() || app.search.is_some() || app.focus == Focus::NewSession {
+        InputTarget::Editor
+    } else if app.focus == Focus::Terminal && !app.show_stats {
+        app.selected_id()
+            .map(InputTarget::Terminal)
+            .unwrap_or(InputTarget::List)
+    } else {
+        InputTarget::List
+    }
+}
+
 struct State {
     events: VecDeque<crate::FrontendInput>,
     closed: bool,
     focused: bool,
     caret_visible: bool,
     caret_anchor: Option<(u16, u16)>,
+    input_target: InputTarget,
+    last_terminal_anchor: Option<(u16, u16)>,
     high_surrogate: Option<u16>,
     mouse: Option<MouseButton>,
     pixels: (i32, i32),
@@ -130,6 +156,8 @@ impl Window {
             focused: false,
             caret_visible: false,
             caret_anchor: None,
+            input_target: InputTarget::List,
+            last_terminal_anchor: None,
             high_surrogate: None,
             mouse: None,
             pixels: (1, 1),
@@ -203,6 +231,14 @@ impl Window {
         self.output_wake.clone()
     }
 
+    /// Synchronize the native IME target with Perch's logical focus before the
+    /// next Win32 message is dispatched. The host window itself never loses
+    /// focus when the user clicks between panes, so WM_KILLFOCUS cannot do this
+    /// job for us.
+    pub fn sync_input(&mut self, app: &App) {
+        self.set_input_target(input_target(app));
+    }
+
     pub fn next_event(
         &mut self,
         timeout: Duration,
@@ -261,6 +297,11 @@ impl Window {
     }
 
     pub fn draw(&mut self, app: &App, runtime: &Runtime) -> Result<()> {
+        // Do this before painting as well as in the event-loop preflight. It
+        // keeps direct redraws and resize-triggered frames from briefly using
+        // the previous pane's IME composition target.
+        let target = input_target(app);
+        self.set_input_target(target);
         let size = self.size();
         if self.terminal.size()? != size {
             self.terminal.backend_mut().resize(size.width, size.height);
@@ -352,10 +393,42 @@ impl Window {
                 }
             }
         }
-        let cursor = app.frame_cursor.get();
-        let anchor = cursor.or(app.ime_anchor.get());
-        self.update_caret(anchor, cursor.is_some());
+        if let InputTarget::Terminal(_) = target {
+            if let Some(anchor) = app.ime_anchor.get() {
+                self.state.last_terminal_anchor = Some(anchor);
+            }
+        }
+        let frame_cursor = app.frame_cursor.get();
+        let (anchor, visible) = match target {
+            InputTarget::Terminal(_) => (
+                frame_cursor
+                    .or(app.ime_anchor.get())
+                    .or(self.state.last_terminal_anchor),
+                frame_cursor.is_some(),
+            ),
+            InputTarget::Editor => (frame_cursor, frame_cursor.is_some()),
+            InputTarget::List => (None, false),
+        };
+        self.update_caret(anchor, visible);
         Ok(())
+    }
+
+    fn set_input_target(&mut self, target: InputTarget) {
+        if self.state.input_target == target {
+            return;
+        }
+        self.state.input_target = target;
+        self.state.caret_anchor = None;
+        self.state.last_terminal_anchor = None;
+        if self.state.focused {
+            unsafe {
+                if self.state.caret_visible {
+                    HideCaret(self.hwnd);
+                }
+            }
+            self.state.caret_visible = false;
+            cancel_ime(self.hwnd, self.state.cell.1);
+        }
     }
 
     fn update_caret(&mut self, anchor: Option<(u16, u16)>, visible: bool) {
@@ -374,25 +447,12 @@ impl Window {
                     SetCaretPos(point.x, point.y);
                     set_ime_position(self.hwnd, Some(point), h);
                 } else {
-                    // A stale composition anchor makes the IME candidate fall back
-                    // to the last console caret, which is often in the session list.
-                    // Move both IME windows off-screen whenever focus leaves an
-                    // editable terminal/status field.
-                    set_ime_position(self.hwnd, None, h);
+                    // A field can disappear without changing the logical pane
+                    // (for example, a zero-sized editor during a resize). Cancel
+                    // once on that transition so no composition survives at a
+                    // stale caret, while avoiding the old per-frame cancellation.
+                    cancel_ime(self.hwnd, h);
                 }
-            } else if let Some((x, y)) = anchor {
-                // Re-apply on every frame so an IME that starts composition between
-                // two paints cannot keep a stale/default candidate position.
-                set_ime_position(
-                    self.hwnd,
-                    Some(POINT {
-                        x: i32::from(x) * w,
-                        y: i32::from(y) * h,
-                    }),
-                    h,
-                );
-            } else {
-                set_ime_position(self.hwnd, None, h);
             }
             if self.state.caret_visible != visible {
                 self.state.caret_visible = visible;
@@ -411,12 +471,6 @@ fn set_ime_position(hwnd: HWND, point: Option<POINT>, cell_height: i32) {
         let context = ImmGetContext(hwnd);
         if context.is_null() {
             return;
-        }
-        if point.is_none() {
-            // Cancel a composition as soon as the UI no longer has an input
-            // field. This prevents the IME from retaining the previous
-            // terminal caret while the session/workspace panes have focus.
-            ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
         }
         let point = point.unwrap_or(POINT {
             x: -32768,
@@ -439,6 +493,19 @@ fn set_ime_position(hwnd: HWND, point: Option<POINT>, cell_height: i32) {
         ImmSetCandidateWindow(context, &candidate);
         ImmReleaseContext(hwnd, context);
     }
+}
+
+fn cancel_ime(hwnd: HWND, cell_height: i32) {
+    unsafe {
+        let context = ImmGetContext(hwnd);
+        if !context.is_null() {
+            ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ImmReleaseContext(hwnd, context);
+        }
+    }
+    // Keep both IME windows away from the content after cancelling. This is
+    // deliberately a one-shot transition operation, never a per-frame call.
+    set_ime_position(hwnd, None, cell_height);
 }
 
 impl Drop for Window {
@@ -928,6 +995,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         WM_SETFOCUS => {
             state.focused = true;
             state.caret_anchor = None;
+            state.caret_visible = false;
+            // The host HWND can regain focus while the logical pane is still
+            // the non-editable list. Cancel any composition left by the
+            // previous foreground window before the next IME message arrives.
+            cancel_ime(hwnd, state.cell.1);
             state.events.push_back(Event::FocusGained.into());
             CreateCaret(hwnd, ptr::null_mut(), 2, state.cell.1);
             0
@@ -936,26 +1008,39 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             state.focused = false;
             state.caret_visible = false;
             state.caret_anchor = None;
+            state.input_target = InputTarget::List;
+            state.last_terminal_anchor = None;
             state.high_surrogate = None;
-            set_ime_position(hwnd, None, state.cell.1);
+            cancel_ime(hwnd, state.cell.1);
             state.events.push_back(Event::FocusLost.into());
             DestroyCaret();
             0
         }
         WM_IME_STARTCOMPOSITION | WM_INPUTLANGCHANGE => {
-            let result = DefWindowProcW(hwnd, message, wp, lp);
-            if let Some((x, y)) = state.caret_anchor {
-                set_ime_position(
-                    hwnd,
-                    Some(POINT {
-                        x: x as i32 * state.cell.0,
-                        y: y as i32 * state.cell.1,
-                    }),
-                    state.cell.1,
-                );
+            if state.input_target == InputTarget::List {
+                let result = DefWindowProcW(hwnd, message, wp, lp);
+                // Perch's list is not an input field. If Windows starts a
+                // composition there (for example after an input-language
+                // switch), immediately cancel it rather than letting the
+                // candidate window land at the previous terminal caret.
+                cancel_ime(hwnd, state.cell.1);
+                result
+            } else {
+                if let Some((x, y)) = state.caret_anchor.or(state.last_terminal_anchor) {
+                    set_ime_position(
+                        hwnd,
+                        Some(POINT {
+                            x: x as i32 * state.cell.0,
+                            y: y as i32 * state.cell.1,
+                        }),
+                        state.cell.1,
+                    );
+                }
+                // Prime the composition/candidate windows before the default
+                // handler can make them visible; this prevents one frame at
+                // the previous pane's caret when the input language changes.
+                DefWindowProcW(hwnd, message, wp, lp)
             }
-            state.events.push_back(Event::FocusGained.into());
-            result
         }
         WM_CAPTURECHANGED => {
             if state.mouse.take().is_some() {
@@ -1022,6 +1107,36 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn app_with_session() -> App {
+        let mut app = App::new(crate::config::Config::default(), None);
+        app.sessions.push(crate::session::Session::new(
+            7,
+            crate::session::SessionSpec {
+                shell: crate::session::ShellKind::Cmd,
+                command: String::new(),
+                cwd: ".".into(),
+            },
+            None,
+        ));
+        app
+    }
+
+    #[test]
+    fn input_target_tracks_logical_pane_focus() {
+        let mut app = app_with_session();
+        assert_eq!(input_target(&app), InputTarget::List);
+
+        app.focus = Focus::Terminal;
+        assert_eq!(input_target(&app), InputTarget::Terminal(7));
+
+        app.focus = Focus::NewSession;
+        assert_eq!(input_target(&app), InputTarget::Editor);
+
+        app.focus = Focus::Terminal;
+        app.show_stats = true;
+        assert_eq!(input_target(&app), InputTarget::List);
+    }
 
     #[test]
     fn repaint_erases_old_pixels_and_keeps_border_next_to_wide_text() {

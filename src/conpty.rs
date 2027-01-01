@@ -176,11 +176,11 @@ pub fn spawn(program: &str, args: &[String], cwd: &Path, cols: u16, rows: u16) -
     attrs.bInheritHandle = 1;
     let mut output_read: HANDLE = std::ptr::null_mut();
     let mut output_write: HANDLE = std::ptr::null_mut();
-    let output_capacity = if std::ptr::eq(api, &SYSTEM) {
-        0
-    } else {
-        256 * 1024
-    };
+    // The default anonymous-pipe buffer is only a few KiB on Windows. Under
+    // sustained terminal output that back-pressures the child before the
+    // reader thread can drain ConPTY. Keep the same large buffer for both the
+    // system and bundled ConPTY backends.
+    let output_capacity = 256 * 1024;
     if unsafe { CreatePipe(&mut output_read, &mut output_write, &attrs, output_capacity) } == 0 {
         unsafe {
             CloseHandle(input_read);

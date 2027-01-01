@@ -248,7 +248,7 @@ impl Runtime {
             .stack_size(128 * 1024)
             .spawn(move || {
                 let mut reader = reader;
-                let mut buf = vec![0u8; 64 * 1024];
+                let mut buf = vec![0u8; 256 * 1024];
                 let mut archive_error = false;
                 let signal = || {
                     if let Some(wake) = &wake {

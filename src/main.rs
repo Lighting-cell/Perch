@@ -447,6 +447,12 @@ impl Frontend {
         Ok(())
     }
 
+    fn sync_input(&mut self, app: &App) {
+        if let Self::Window(window) = self {
+            window.sync_input(app);
+        }
+    }
+
     fn next_event(
         &mut self,
         timeout: Duration,
@@ -503,6 +509,11 @@ fn run(
         if !app.horizontal_drag_active() && app.sync_workspace() {
             dirty = true;
         }
+        // The list, terminal and editor are panes inside one HWND.  Sync the
+        // logical input target before dispatching the next Win32 message so
+        // WM_CHAR/WM_IME events cannot be delivered with the previous pane's
+        // IME state after a focus-changing key or mouse event.
+        terminal.sync_input(app);
 
         if matches!(app.focus, Focus::NewSession)
             || app.show_stats

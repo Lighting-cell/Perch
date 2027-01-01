@@ -175,7 +175,6 @@ fn draw_frame(frame: &mut Frame, app: &App, rt: &Runtime, native: bool) {
     app.list_rail.set(None);
     app.workspace_rail.set(None);
     app.ime_anchor.set(None);
-    app.ime_anchor_hidden.set(false);
     app.frame_cursor.set(None);
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
@@ -943,7 +942,7 @@ fn draw_terminal(frame: &mut Frame, app: &App, rt: &Runtime, area: Rect, native:
         .selection
         .filter(|selection| selection.session == session.id);
     let search = app.search_matches(session.id);
-    let (lines, cursor, cursor_visible) = {
+    let (lines, cursor, cursor_visible, at_bottom) = {
         let Ok(parser) = handle.lock() else {
             return;
         };
@@ -965,6 +964,7 @@ fn draw_terminal(frame: &mut Frame, app: &App, rt: &Runtime, area: Rect, native:
             lines,
             screen.cursor_position(),
             screen.cursor_visible() && screen.scrollback() == 0,
+            screen.scrollback() == 0,
         )
     };
     if let Some(lines) = lines {
@@ -977,12 +977,17 @@ fn draw_terminal(frame: &mut Frame, app: &App, rt: &Runtime, area: Rect, native:
         && cursor.0 < inner.height
         && cursor.1 < inner.width
     {
-        let anchor = (inner.x + cursor.1, inner.y + cursor.0);
-        app.ime_anchor.set(Some(anchor));
-        if cursor_visible {
-            set_frame_cursor(frame, app, anchor);
-        } else {
-            app.ime_anchor_hidden.set(true);
+        // A running Agent redraws its TUI cursor while it is producing output.
+        // That cursor is not a stable text-input position. Keep the last stable
+        // anchor until the Agent returns to WaitingInput instead of moving the
+        // Windows IME candidate on every output frame.
+        let agent_running = session.agent_active && session.state == SessionState::Running;
+        if at_bottom && !agent_running {
+            let anchor = (inner.x + cursor.1, inner.y + cursor.0);
+            app.ime_anchor.set(Some(anchor));
+            if cursor_visible {
+                set_frame_cursor(frame, app, anchor);
+            }
         }
     }
 }
